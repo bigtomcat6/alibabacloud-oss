@@ -1,0 +1,22 @@
+[package]
+name = "oss-native-sdk"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+description = "Small async Rust client for a narrow, typed subset of the native Aliyun OSS REST API (V4 signatures, not S3)."
+
+[dependencies]
+bytes = "1"
+futures-core = "0.3"
+hmac = "0.12"
+httpdate = "1"
+quick-xml = "0.37"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+sha2 = "0.10"
+time = "0.3"
+
+[dev-dependencies]
+futures-util = "0.3"
+time = { version = "0.3", features = ["macros"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time"] }

@@ -1,0 +1,259 @@
+# oss-native-sdk
+
+A small async Rust client for a **narrow, typed slice of the native Aliyun OSS
+REST API**, using the official OSS V4 request signature
+(`OSS4-HMAC-SHA256`).
+
+This is deliberately **not** an S3 client and not a general-purpose OSS SDK.
+It exists to serve one application's upload/copy/multipart workflow, with an
+emphasis on unambiguous failure semantics over breadth.
+
+- Crate: `oss-native-sdk` (v0.1.0, `publish = false`)
+- License: Apache-2.0
+- Scope contract: [`docs/api-coverage.md`](docs/api-coverage.md)
+
+## What is covered
+
+| Operation | Method / path | Notes |
+|---|---|---|
+| `PutObject` | `PUT /{key}` | bytes or known-length stream |
+| `HeadObject` | `HEAD /{key}` | metadata, no body |
+| `CopyObject` | `PUT /{key}` + `x-oss-copy-source` | same or cross bucket |
+| `InitiateMultipartUpload` | `POST /{key}?uploads` | returns upload id |
+| `UploadPart` | `PUT /{key}?partNumber&uploadId` | bytes or known-length stream |
+| `ListParts` | `GET /{key}?uploadId` | marker pagination |
+| `CompleteMultipartUpload` | `POST /{key}?uploadId` | explicit part list |
+| `AbortMultipartUpload` | `DELETE /{key}?uploadId` | |
+| `GetBucketVersioning` | `GET /?versioning` | the only control-plane call |
+
+Anything not in that table is out of scope. See `docs/api-coverage.md` for the
+operation-level contract and the explicitly non-promised surface.
+
+## Quick start
+
+```rust,no_run
+use bytes::Bytes;
+use oss_native_sdk::{Client, Credentials};
+
+# async fn run() -> Result<(), oss_native_sdk::Error> {
+let client = Client::builder()
+    .endpoint("oss-cn-hangzhou.aliyuncs.com")
+    .region("cn-hangzhou")
+    .credentials(Credentials::new("access-key-id", "access-key-secret"))
+    .build()?; // validates locally; no request
+
+let put = client
+    .put_object("examplebucket", "path/object.bin", Bytes::from_static(b"hello"))
+    .content_type("application/octet-stream")
+    .send()
+    .await?;
+println!("etag = {:?}", put.etag);
+# Ok(())
+# }
+```
+
+`build()` performs no I/O, so a misconfigured client fails before anything is
+billed.
+
+## Deliberate design decisions and tradeoffs
+
+### OSS-native, not S3-shaped
+
+Endpoints are OSS virtual-host endpoints (`bucket.oss-cn-hangzhou.aliyuncs.com`),
+not S3 paths. Canonicalization follows the OSS V4 documentation and the official
+Go SDK vectors, not AWS SigV4. In particular:
+
+- The canonical URI is `/{bucket}/{key}` even though the transmitted
+  virtual-host path is `/{key}`. The bucket prefix is part of the signature.
+- Query parameters are percent-encoded with **uppercase** hex and sorted by
+  encoded name; an absent/empty value is emitted as a bare name (`?uploads`,
+  `?versioning`) with no `=`.
+- `+` is never an encoding for space anywhere in a key, a query, or
+  `x-oss-copy-source`. Space is `%20`; a literal `+` is `%2B`.
+- Body length is signed as an *additional* header (`content-length`) rather than
+  a default-signed header.
+
+The signer is verified against the official published Go SDK vectors
+(`oss/signer/signer_test.go`: basic, STS token, and additional-headers cases).
+The canonical request and its SHA-256 from the official V4 documentation page
+are reproduced exactly; the page's printed final signature is illustrative (it
+does not verify against that canonical request and the placeholder secret), so
+signature correctness is anchored on the Go SDK vectors.
+
+### Raw keys are accepted, with documented unsafe gaps rejected
+
+Keys may contain spaces, `+`, `%`, non-ASCII UTF-8, and `/`; slashes stay
+slashes. Before any socket work, the SDK rejects:
+
+- empty keys, or keys over 1023 bytes;
+- keys starting with `/`;
+- ASCII control characters (which are invalid in HTTP headers and XML);
+- keys containing a `.` or `..` path segment (path-traversal ambiguity);
+- invalid bucket names and invalid part/upload-id values.
+
+The local request URL uses an explicit path-style form for loopback endpoints
+and virtual-host form for real endpoints; both sign the same authoritative
+`/{bucket}/{key}` canonical URI. This is tested.
+
+### No redirects, no retries, no implicit preflights
+
+- `reqwest` is configured with `redirect::Policy::none()`. A 3xx becomes a
+  structured service error and is surfaced, never followed.
+- The SDK performs **no** application-level retries, and it explicitly installs
+  `reqwest::retry::never()` so reqwest's default protocol-NACK retrying is
+  disabled. A request is attempted at most once.
+- Nothing is fetched implicitly. In particular, the SDK never calls
+  `GetBucketVersioning` on your behalf to decide whether
+  `x-oss-forbid-overwrite` will be honored. That is one billable request per
+  check and the caller owns it.
+- Loopback endpoints are built with `no_proxy()`, so local test traffic cannot
+  leak through an environment proxy.
+
+### Unknown outcomes are first-class
+
+`Error` has three shapes:
+
+| Variant | Meaning | Safe next step |
+|---|---|---|
+| `InvalidInput` | rejected locally | fix input; nothing was sent |
+| `Service(ServiceError)` | the service answered with a rejection | branch on code/status |
+| `OutcomeUnknown(OutcomeUnknown)` | request may have been sent; outcome not established | reconcile, then decide |
+
+`OutcomeUnknown` carries `operation`, `phase` (`Transport`, `Body`, `Decode`),
+any status/request id that did arrive, and `may_have_applied`. For mutating
+operations it is set conservatively: a connection that failed after the request
+started, a body read that ended early, or a success body that could not be
+decoded all leave `may_have_applied = true`. Reconcile with `HeadObject`
+(writes/copies) or `ListParts`/`HeadObject` (multipart) instead of retrying
+blindly.
+
+A `HeadObject` reconciliation verifies the **current** state of the key under
+your own evidence (size, ETag, CRC64, metadata). It does not prove that a
+particular earlier `CopyObject` or `PutObject` produced that state: another
+writer can have changed the object, or the observed version may predate or
+postdate the ambiguous request. Treat HEAD as evidence, not as proof of which
+mutation applied.
+
+A related OSS hazard is handled explicitly: OSS can return **HTTP 200 with an
+`<Error>` body** (documented for `CompleteMultipartUpload`, seen elsewhere). The
+SDK parses every success body for an error document first, and reports it as a
+`ServiceError` with `http_status = 200` and `may_have_applied = true` for
+mutations.
+
+`ServiceError` retains `http_status`, `Code`, `Message`, `RequestId`, `HostId`,
+`EC`, `RecommendDoc`, and `x-oss-server-time` when present. A `HEAD` rejection
+has no HTTP body by definition, so the error is reconstructed from documented
+headers (`x-oss-request-id`, `x-oss-ec`, `x-oss-host-id`) and, when present, the
+base64 `<Error>` document in `x-oss-err`, plus the HTTP reason phrase. Unknown
+codes are preserved verbatim rather than mapped or dropped.
+
+Diagnostic bodies are bounded (64 KiB for error documents, 4 MiB for success
+documents). A truncated error body is still classified with a tolerant element
+scan, so a huge message does not turn a definite rejection into an unknown
+outcome. A success body above the bound is never silently truncated, because a
+partial success document cannot be trusted: for a read it is rejected as
+`InvalidInput` (nothing was mutated), while for a mutation it becomes
+`OutcomeUnknown` with the success status and diagnostics, because the write may
+already have been applied. The SDK never replays the request.
+
+### Credential redaction
+
+The `Debug` implementation for `Credentials` redacts all credential values. The
+SDK does not log or include signing internals in errors. The STS token is sent
+as the signed `x-oss-security-token` header. Client construction rejects tokens
+with leading or trailing whitespace.
+
+Before retaining service errors or response diagnostics, the SDK replaces
+matches for the request's AccessKey secret, standalone AccessKey ID, STS token,
+signed `Authorization` value, and signature with `<redacted>`. This also covers
+error documents decoded from `x-oss-err`, and applies before `Debug` or `Display`
+can render those fields.
+
+### Safe-by-default overwrite protection, with an explicit opt-out
+
+`PutObject` and `CompleteMultipartUpload` send the signed
+`x-oss-forbid-overwrite: true` header by default, so a key collision fails with
+`409 FileAlreadyExists` instead of silently clobbering data. Call
+`.allow_overwrite()` to opt into normal OSS overwrite semantics.
+
+Important, documented OSS limitation exposed rather than hidden:
+
+- `x-oss-forbid-overwrite` is honored **only** on a bucket that has **never**
+  enabled versioning. If versioning is `Enabled` or `Suspended`, OSS ignores the
+  header and the write may overwrite.
+- The header has a documented QPS cost; OSS asks high-throughput users
+  (QPS > 1000) to contact support.
+- The caller must preflight `GetBucketVersioning`, confirm the bucket has never
+  enabled versioning, and ensure that configuration is stable for the lifetime
+  of the workflow. The SDK provides `GetBucketVersioning`, including the
+  documented empty-`VersioningConfiguration` "never enabled" case. A response
+  that does not match the documented shape (an unexpected child element, more
+  than one `Status`, or a non-empty value this version does not recognize) is
+  reported as `VersioningStatus::Unknown`, never as "never enabled", because a
+  wrong "safe" answer would defeat the protection. The SDK does not enforce the
+  decision.
+
+### Copy is not a destination CAS
+
+`CompleteMultipartUpload` requires a non-empty, strictly ascending, duplicate-free
+part list (ETags as returned by `UploadPart`); the SDK validates this before
+sending.
+
+`CopyObject` can require a source ETag (`x-oss-copy-source-if-match`) and can
+set destination metadata and storage class explicitly. That condition protects
+the **source** only. It is not compare-and-swap on the destination; a concurrent
+writer can still win. Metadata is only sent when you set it, because a same-key
+copy ignores source metadata and takes request metadata - use `metadata(...)` or
+`replace_metadata(...)` to be explicit. Encryption is never inherited; set it
+explicitly with the typed `ServerSideEncryption`.
+
+### Typed, minimal models
+
+Responses expose the fields this workflow needs: ETags with their quotes
+preserved, storage class (including `ColdArchive` and `DeepColdArchive`),
+optional decimal `u64` CRC64, content length, version ids, encryption, and
+request diagnostics. Obscure options and headers are intentionally not modeled;
+adding them later is additive.
+
+### Transport
+
+One shared `reqwest` client per `Client`, rustls only, with configurable connect
+and per-read timeouts and an optional overall timeout (unset by default so large
+uploads are not cut off mid-stream). Uploads require a known length; streaming
+bodies declare it and the SDK signs and sends `Content-Length`.
+
+### Clock
+
+The signer takes an explicit timestamp. Production uses the system clock;
+tests pass fixed instants, so no test depends on wall-clock time and there is no
+clock-skew machinery in the SDK.
+
+## Testing
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+cargo test --doc
+```
+
+Tests are hermetic:
+
+- signer vectors are the published official vectors and the official docs
+  canonicalization example;
+- integration tests run against a loopback HTTP server over a real socket and
+  assert the actual request line, headers, signature, and body bytes;
+- coverage includes V4 canonicalization/ordering, uppercase percent-encoding,
+  dot-segment rejection, `200`-with-`<Error>`, `409 FileAlreadyExists`, unknown
+  codes, HEAD-without-body fallback, no redirect following, no retry after a
+  mid-flight disconnect, ambiguous statuses for mutations, multipart resume via
+  `ListParts`, and `GetBucketVersioning` blank/`Enabled`/`Suspended`/unknown.
+
+No real credentials, no real OSS endpoint, and no billable request are used.
+
+## Out of scope
+
+Application policy - queues, SQLite, billing thresholds, lifecycle automation -
+does not belong in this crate. Listing, download, delete, restore, ACL/policy,
+and version addressing are not implemented in v0.1.0; see
+`docs/api-coverage.md`.
