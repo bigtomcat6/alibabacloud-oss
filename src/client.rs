@@ -544,6 +544,7 @@ impl<'a> PreparedRequest<'a> {
 }
 
 pub(crate) struct RawSuccess {
+    pub status: StatusCode,
     pub diagnostics: Diagnostics,
     pub headers: HeaderMap,
     pub body: Bytes,
@@ -686,6 +687,7 @@ impl Client {
         // HEAD responses never carry a body.
         if request.method == Method::HEAD {
             return Ok(RawSuccess {
+                status,
                 diagnostics,
                 headers: response.headers().clone(),
                 body: Bytes::new(),
@@ -751,6 +753,7 @@ impl Client {
         }
 
         Ok(RawSuccess {
+            status,
             diagnostics,
             headers: response.headers().clone(),
             body,

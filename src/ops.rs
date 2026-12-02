@@ -882,6 +882,7 @@ impl<'a> InitiateMultipartUpload<'a> {
         let key = match root.child_text("Key") {
             Some(key) => decode_key_if_encoded(
                 Operation::InitiateMultipartUpload,
+                reqwest::StatusCode::OK,
                 &root,
                 key,
                 success.diagnostics.clone(),
@@ -1026,6 +1027,7 @@ impl<'a> ListParts<'a> {
         let key = match root.child_text("Key") {
             Some(key) => decode_key_if_encoded(
                 Operation::ListParts,
+                reqwest::StatusCode::OK,
                 &root,
                 key,
                 success.diagnostics.clone(),
@@ -1130,7 +1132,8 @@ impl<'a> CompleteMultipartUpload<'a> {
     ///
     /// An HTTP 200 carrying an `<Error>` body is returned as a service error
     /// with `may_have_applied` set, because OSS may still be finishing the
-    /// commit.
+    /// commit. A success body without a bucket or key leaves the outcome
+    /// unknown; reconcile the destination instead of replaying the request.
     pub async fn send(self) -> Result<CompleteMultipartUploadResponse, Error> {
         validate_bucket(Operation::CompleteMultipartUpload, self.bucket)?;
         validate_key(Operation::CompleteMultipartUpload, self.key)?;
@@ -1150,35 +1153,41 @@ impl<'a> CompleteMultipartUpload<'a> {
         request.body(UploadBody::bytes(complete_body(&self.parts)));
         let success = self.client.execute(request).await?;
         let headers = &success.headers;
-        let diagnostics = success.diagnostics.clone();
-        let root = xml::parse(&success.body).map_err(|error| {
+        let decode_error = |detail| {
             decode_unknown(
                 Operation::CompleteMultipartUpload,
-                Some(reqwest::StatusCode::OK),
-                diagnostics.clone(),
-                error.message(),
+                Some(success.status),
+                success.diagnostics.clone(),
+                detail,
             )
-        })?;
+        };
+        let root = xml::parse(&success.body).map_err(|error| decode_error(error.message()))?;
         if root.name != "CompleteMultipartUploadResult" {
-            return Err(decode_unknown(
-                Operation::CompleteMultipartUpload,
-                Some(reqwest::StatusCode::OK),
-                diagnostics,
+            return Err(decode_error(
                 "unexpected CompleteMultipartUpload response document",
             ));
         }
-        let key = match root.child_text("Key") {
-            Some(key) => decode_key_if_encoded(
-                Operation::CompleteMultipartUpload,
-                &root,
-                key,
-                success.diagnostics.clone(),
-            )?,
-            None => self.key.to_owned(),
-        };
+        let bucket = root
+            .child("Bucket")
+            .map(|node| node.text.as_str())
+            .filter(|bucket| !bucket.trim().is_empty())
+            .ok_or_else(|| decode_error("CompleteMultipartUpload response has no Bucket"))?;
+        // Do not trim a literal Key: spaces can be part of the object name.
+        let key = root
+            .child("Key")
+            .map(|node| node.text.as_str())
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| decode_error("CompleteMultipartUpload response has no Key"))?;
+        let key = decode_key_if_encoded(
+            Operation::CompleteMultipartUpload,
+            success.status,
+            &root,
+            key,
+            success.diagnostics.clone(),
+        )?;
         Ok(CompleteMultipartUploadResponse {
             location: root.child_text("Location").map(ToOwned::to_owned),
-            bucket: root.child_text("Bucket").unwrap_or(self.bucket).to_owned(),
+            bucket: bucket.to_owned(),
             key,
             upload_id: self.upload_id.to_owned(),
             etag: root
@@ -1299,6 +1308,7 @@ fn complete_body(parts: &[CompletedPart]) -> Vec<u8> {
 
 fn decode_key_if_encoded(
     operation: Operation,
+    status: reqwest::StatusCode,
     root: &xml::Node,
     key: &str,
     diagnostics: Diagnostics,
@@ -1313,7 +1323,7 @@ fn decode_key_if_encoded(
             Error::OutcomeUnknown(Box::new(crate::error::OutcomeUnknown::new(
                 operation,
                 crate::error::UnknownPhase::Decode,
-                Some(200),
+                Some(status.as_u16()),
                 diagnostics,
                 message,
                 None,

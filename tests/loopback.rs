@@ -655,6 +655,7 @@ async fn multipart_resume_flow_lists_parts_and_commits_sorted_unique_parts() {
         .await
         .unwrap();
     assert_eq!(completed.etag.unwrap().as_str(), "\"FINALETAG\"");
+    assert_eq!(completed.bucket, "test-bucket");
     assert_eq!(completed.key, "multi/part.bin");
 
     let requests = server.requests.lock().unwrap();
@@ -716,6 +717,100 @@ async fn complete_rejects_unsorted_or_duplicate_parts_before_sending() {
         .unwrap_err();
     assert!(matches!(error, Error::InvalidInput(_)));
     assert!(server.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn complete_receipt_without_bucket_or_key_is_outcome_unknown() {
+    for (case, status, http_status, destination) in [
+        ("ETag only", "200 OK", 200, ""),
+        ("missing Bucket", "200 OK", 200, "<Key>multi/part.bin</Key>"),
+        (
+            "missing Key",
+            "201 Created",
+            201,
+            "<Bucket>test-bucket</Bucket>",
+        ),
+        (
+            "empty Bucket",
+            "200 OK",
+            200,
+            "<Bucket/><Key>multi/part.bin</Key>",
+        ),
+        (
+            "empty Key",
+            "200 OK",
+            200,
+            "<Bucket>test-bucket</Bucket><Key></Key>",
+        ),
+    ] {
+        let body = format!(
+            r#"<CompleteMultipartUploadResult>{destination}<ETag>"FINALETAG"</ETag></CompleteMultipartUploadResult>"#
+        );
+        let server = mock(vec![response(
+            status,
+            &[("x-oss-request-id", "receipt-1")],
+            &body,
+        )])
+        .await;
+        let result = server
+            .client
+            .complete_multipart_upload(
+                "test-bucket",
+                "multi/part.bin",
+                "upload-id-1",
+                vec![CompletedPart::new(1, "\"ETAG1\"")],
+            )
+            .send()
+            .await;
+
+        let error = result.expect_err(case);
+        let unknown = error
+            .unknown()
+            .expect("ambiguous receipt, not local rejection");
+        assert_eq!(
+            unknown.operation,
+            oss_native_sdk::Operation::CompleteMultipartUpload,
+            "{case}"
+        );
+        assert_eq!(
+            unknown.phase,
+            oss_native_sdk::UnknownPhase::Decode,
+            "{case}"
+        );
+        assert_eq!(unknown.http_status, Some(http_status), "{case}");
+        assert_eq!(
+            unknown.diagnostics.request_id.as_deref(),
+            Some("receipt-1"),
+            "{case}"
+        );
+        assert!(unknown.may_have_applied, "{case}");
+        assert_eq!(server.requests.lock().unwrap().len(), 1, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn complete_receipt_preserves_exact_key() {
+    for (encoding_type, xml_key) in [
+        ("<EncodingType>url</EncodingType>", "%20%2B%252F%20"),
+        ("", " +%2F "),
+    ] {
+        let body = format!(
+            r#"<CompleteMultipartUploadResult xmlns="http://doc.oss-cn-hangzhou.aliyuncs.com">{encoding_type}<Location>https://test-bucket.oss-cn-hangzhou.aliyuncs.com/%20%2B%252F%20</Location><Bucket>test-bucket</Bucket><Key>{xml_key}</Key><ETag>"FINALETAG"</ETag></CompleteMultipartUploadResult>"#
+        );
+        let server = mock(vec![ok(&[], &body)]).await;
+        let receipt = server
+            .client
+            .complete_multipart_upload(
+                "test-bucket",
+                " +%2F ",
+                "upload-id-1",
+                vec![CompletedPart::new(1, "\"ETAG1\"")],
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(receipt.key, " +%2F ");
+    }
 }
 
 #[tokio::test]
