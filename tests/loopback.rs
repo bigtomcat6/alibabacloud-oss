@@ -621,14 +621,14 @@ async fn multipart_resume_flow_lists_parts_and_commits_sorted_unique_parts() {
 <InitiateMultipartUploadResult>
   <Bucket>test-bucket</Bucket>
   <Key>multi%2Fpart.bin</Key>
-  <UploadId>upload-id-1</UploadId>
+  <UploadId> upload-id-1 </UploadId>
   <EncodingType>url</EncodingType>
 </InitiateMultipartUploadResult>"#;
     let list = r#"<?xml version="1.0" encoding="UTF-8"?>
 <ListPartsResult>
   <Bucket>test-bucket</Bucket>
   <Key>multi%2Fpart.bin</Key>
-  <UploadId>upload-id-1</UploadId>
+  <UploadId> upload-id-1 </UploadId>
   <EncodingType>url</EncodingType>
   <PartNumberMarker>0</PartNumberMarker>
   <NextPartNumberMarker>3</NextPartNumberMarker>
@@ -695,7 +695,7 @@ async fn multipart_resume_flow_lists_parts_and_commits_sorted_unique_parts() {
     // Resume: learn what already exists.
     let listed = server
         .client
-        .list_parts("test-bucket", "multi/part.bin", "upload-id-1")
+        .list_parts("test-bucket", "multi/part.bin", &initiated.upload_id)
         .max_parts(2)
         .send()
         .await
@@ -711,6 +711,7 @@ async fn multipart_resume_flow_lists_parts_and_commits_sorted_unique_parts() {
         vec![1, 3]
     );
     assert_eq!(listed.key, "multi/part.bin");
+    assert_eq!(listed.upload_id, "upload-id-1");
 
     server
         .client
@@ -1639,7 +1640,7 @@ async fn list_parts_decodes_url_encoded_key_without_plus_to_space() {
     let body = r#"<ListPartsResult>
   <Bucket>bucket-ok</Bucket>
   <Key>dir/a+b%2Bc%20d%25e</Key>
-  <UploadId>u-1</UploadId>
+  <UploadId>   </UploadId>
   <EncodingType>url</EncodingType>
   <PartNumberMarker>0</PartNumberMarker>
   <MaxParts>1000</MaxParts>
@@ -1653,6 +1654,24 @@ async fn list_parts_decodes_url_encoded_key_without_plus_to_space() {
         .await
         .unwrap();
     assert_eq!(listed.key, "dir/a+b+c d%e");
+    assert_eq!(listed.upload_id, "u-1"); // Fall back to the requested ID.
+}
+
+#[tokio::test]
+async fn initiate_multipart_upload_rejects_a_blank_upload_id() {
+    let body = "<InitiateMultipartUploadResult><UploadId> \t\n </UploadId></InitiateMultipartUploadResult>";
+    let server = mock(vec![ok(&[], body)]).await;
+    let error = server
+        .client
+        .initiate_multipart_upload("bucket-ok", "k")
+        .send()
+        .await
+        .unwrap_err();
+    let Error::OutcomeUnknown(unknown) = error else {
+        panic!("expected unknown outcome, got {error}");
+    };
+    assert_eq!(unknown.phase, oss_native_sdk::UnknownPhase::Decode);
+    assert!(unknown.may_have_applied);
 }
 
 #[tokio::test]
@@ -3039,6 +3058,10 @@ async fn head_object_malformed_restore_expiry_is_unknown_and_retains_raw() {
         "ongoing-request=\"false\", expiry-date=\"not-a-date\"",
         "ongoing-request=\"false\", expiry-date=\"\"",
         "ongoing-request=\"false\", expiry-date=\"Fri, 32 Dec 2012 00:00:00 GMT\"",
+        "ongoing-request=\"false\", not-expiry-date=\"Fri, 21 Dec 2012 00:00:00 GMT\"",
+        "ongoing-request=\"false\", expiry-date=\"Fri, 21 Dec 2012 00:00:00 GMT\"garbage",
+        "ongoing-request=\"false\", expiry-date=\"Fri, 21 Dec 2012 00:00:00 GMT\", EXPIRY-DATE=\"Fri, 21 Dec 2012 00:00:00 GMT\"",
+        "ongoing-request=\"false\", expiry-date=\"Fri, 21 Dec 2012 00:00:00 GMT\", ongoing-request=\"true\"",
     ] {
         let server = mock(vec![response("200 OK", &[("x-oss-restore", header)], "")]).await;
         let head = server
@@ -3057,8 +3080,11 @@ async fn head_object_malformed_restore_expiry_is_unknown_and_retains_raw() {
 
 #[tokio::test]
 async fn list_objects_v2_malformed_restore_info_is_unknown_and_retains_raw() {
-    let body = r#"<ListBucketResult><Name>bucket-ok</Name><MaxKeys>1</MaxKeys><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><EncodingType>url</EncodingType><Contents><Key>cold</Key><RestoreInfo>ongoing-request="false"</RestoreInfo></Contents></ListBucketResult>"#;
-    let server = mock(vec![ok(&[], body)]).await;
+    let raw = r#"ongoing-request="false", not-expiry-date="Fri, 21 Dec 2012 00:00:00 GMT""#;
+    let body = format!(
+        r#"<ListBucketResult><Name>bucket-ok</Name><MaxKeys>1</MaxKeys><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><EncodingType>url</EncodingType><Contents><Key>cold</Key><RestoreInfo>{raw}</RestoreInfo></Contents></ListBucketResult>"#
+    );
+    let server = mock(vec![ok(&[], &body)]).await;
     let listed = server
         .client
         .list_objects_v2("bucket-ok")
@@ -3068,7 +3094,7 @@ async fn list_objects_v2_malformed_restore_info_is_unknown_and_retains_raw() {
     let restore = listed.objects[0].restore_info.as_ref().unwrap();
     assert_eq!(restore.state, RestoreState::Unknown);
     assert!(restore.expiry.is_none());
-    assert_eq!(restore.raw, "ongoing-request=\"false\"");
+    assert_eq!(restore.raw, raw);
 }
 
 #[tokio::test]
@@ -3232,7 +3258,8 @@ async fn wrong_region_endpoint_hint_is_a_strict_normalized_hostname() {
 #[tokio::test]
 async fn wrong_region_endpoint_cannot_reflect_credentials() {
     let body = format!(
-        "<Error><Code>PermanentRedirect</Code><Message>wrong region</Message><Endpoint>{AK}.oss-cn-shanghai.aliyuncs.com</Endpoint><RequestId>region-redact</RequestId></Error>"
+        "<Error><Code>PermanentRedirect</Code><Message>wrong region</Message><Endpoint>prefix{}suffix.example.invalid</Endpoint><RequestId>region-redact</RequestId></Error>",
+        AK.to_ascii_uppercase()
     );
     let server = mock(vec![response("301 Moved Permanently", &[], &body)]).await;
     let error = server
@@ -3243,12 +3270,19 @@ async fn wrong_region_endpoint_cannot_reflect_credentials() {
         .unwrap_err();
     let service = error.service().unwrap();
     assert!(service.is_wrong_region());
-    // The credential fragment is scrubbed before the endpoint is validated,
-    // leaving an invalid host that is dropped rather than exposed.
+    // Even within a hostname label, the normalized credential is sensitive.
     assert!(service.endpoint.is_none());
     let rendered = format!("{error} {error:?} {service:?}");
-    assert!(!rendered.contains(AK));
+    assert!(!rendered.to_ascii_lowercase().contains(AK));
     assert!(!rendered.contains(SK));
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(
+        request.authorization(),
+        sign_with(request, "GET", "/bucket-ok/", &[]).authorization
+    );
 }
 
 #[tokio::test]

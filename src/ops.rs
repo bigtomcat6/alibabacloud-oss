@@ -368,62 +368,63 @@ impl ListMultipartUploadsResponse {
 }
 
 fn parse_restore_info(value: &str) -> RestoreInfo {
-    let raw = value.trim();
-    let mut ongoing = None;
-    let mut expiry_candidate = None;
-    let lower = raw.to_ascii_lowercase();
-    if let Some(index) = lower.find("ongoing-request") {
-        let rest = raw[index + "ongoing-request".len()..].trim_start();
-        if let Some(rest) = rest.strip_prefix('=') {
-            let rest = rest.trim_start();
-            if let Some(rest) = rest.strip_prefix('"') {
-                ongoing = rest
-                    .find('"')
-                    .and_then(|end| parse_restore_bool(&rest[..end]));
-            } else {
-                let end = rest.find(',').unwrap_or(rest.len());
-                ongoing = parse_restore_bool(rest[..end].trim());
-            }
-        }
-    }
-    if let Some(index) = lower.find("expiry-date") {
-        let rest = raw[index + "expiry-date".len()..].trim_start();
-        if let Some(rest) = rest.strip_prefix('=') {
-            let rest = rest.trim_start();
-            if let Some(rest) = rest.strip_prefix('"') {
-                // The HTTP date itself contains a comma, so read to the closing
-                // quote rather than splitting on commas.
-                if let Some(value) = rest.find('"').map(|end| rest[..end].to_owned()) {
-                    if valid_restore_expiry(&value) {
-                        expiry_candidate = Some(value);
-                    }
-                }
-            } else {
-                let end = rest.find(',').unwrap_or(rest.len());
-                let value = rest[..end].trim();
-                if valid_restore_expiry(value) {
-                    expiry_candidate = Some(value.to_owned());
-                }
-            }
-        }
-    }
-    // `Restored` is meaningful only with the documented, well-formed expiry:
-    // callers use it to decide whether an archival object is readable now.
-    // A missing or unparseable expiry stays `Unknown` and `raw` preserves the
-    // exact header/XML text for reconciliation.
-    let state = match ongoing {
-        Some(true) => RestoreState::InProgress,
-        Some(false) if expiry_candidate.is_some() => RestoreState::Restored,
-        _ => RestoreState::Unknown,
-    };
+    let (state, expiry) = parse_restore_fields(value).unwrap_or((RestoreState::Unknown, None));
     RestoreInfo {
         state,
-        expiry: if state == RestoreState::Restored {
-            expiry_candidate
+        expiry: expiry.map(ToOwned::to_owned),
+        raw: value.to_owned(),
+    }
+}
+
+fn parse_restore_fields(mut fields: &str) -> Option<(RestoreState, Option<&str>)> {
+    let mut ongoing = None;
+    let mut expiry = None;
+    loop {
+        let (name, rest) = fields.split_once('=')?;
+        let name = name.trim();
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return None;
+        }
+        let rest = rest.trim_start();
+        let (value, next) = if let Some(quoted) = rest.strip_prefix('"') {
+            // A quoted HTTP date includes a comma that is not a field separator.
+            let (value, next) = quoted.split_once('"')?;
+            (value, next.trim_start())
         } else {
-            None
-        },
-        raw: raw.to_owned(),
+            let (unquoted, next) = rest.split_at(rest.find(',').unwrap_or(rest.len()));
+            let value = unquoted.trim_end();
+            if value.is_empty() || value.contains(['"', '=']) || value.contains(char::is_whitespace)
+            {
+                return None;
+            }
+            (value, next)
+        };
+
+        if name.eq_ignore_ascii_case("ongoing-request") {
+            if ongoing.is_some() {
+                return None;
+            }
+            ongoing = Some(parse_restore_bool(value)?);
+        } else if name.eq_ignore_ascii_case("expiry-date") {
+            if expiry.is_some() || !valid_restore_expiry(value) {
+                return None;
+            }
+            expiry = Some(value);
+        }
+
+        if next.is_empty() {
+            break;
+        }
+        fields = next.strip_prefix(',')?;
+    }
+    match ongoing? {
+        true => Some((RestoreState::InProgress, None)),
+        // Callers must not treat an archive as readable without a valid expiry.
+        false => Some((RestoreState::Restored, Some(expiry?))),
     }
 }
 
@@ -1322,22 +1323,18 @@ impl<'a> InitiateMultipartUpload<'a> {
             )?,
             None => self.key.to_owned(),
         };
-        let upload_id = root
-            .child_text_raw("UploadId")
-            .unwrap_or_default()
-            .to_owned();
-        if upload_id.is_empty() {
+        let Some(upload_id) = root.child_text("UploadId") else {
             return Err(decode_unknown(
                 Operation::InitiateMultipartUpload,
                 Some(reqwest::StatusCode::OK),
                 success.diagnostics.clone(),
                 "InitiateMultipartUpload response has no UploadId",
             ));
-        }
+        };
         Ok(InitiateMultipartUploadResponse {
             bucket: root.child_text("Bucket").unwrap_or(self.bucket).to_owned(),
             key,
-            upload_id,
+            upload_id: upload_id.to_owned(),
             server_side_encryption: parse_encryption(headers),
             diagnostics: success.diagnostics,
         })
@@ -1514,7 +1511,7 @@ impl<'a> ListParts<'a> {
             bucket: root.child_text("Bucket").unwrap_or(self.bucket).to_owned(),
             key,
             upload_id: root
-                .child_text_raw("UploadId")
+                .child_text("UploadId")
                 .unwrap_or(self.upload_id)
                 .to_owned(),
             part_number_marker: root

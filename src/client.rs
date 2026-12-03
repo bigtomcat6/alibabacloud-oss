@@ -1121,34 +1121,14 @@ impl<'a> Redactor<'a> {
         redacted
     }
 
-    /// Redact a value that has been ASCII-lowercased by normalization.
-    ///
-    /// The endpoint hint is the only normalized diagnostic: a reflected
-    /// credential must still be recognized after the hostname is lowercased,
-    /// without making all other diagnostic matching case-insensitive.
-    fn clean_normalized(&self, value: &str, max_chars: usize) -> Option<String> {
-        let filtered: String = value
-            .chars()
-            .filter(|character| !character.is_control())
-            .collect();
-        let mut known: Vec<String> = self
-            .values
+    /// A normalized endpoint hint must not retain even a credential embedded
+    /// in a hostname label. Ordinary error codes still use standalone ID matches.
+    fn host_contains_credential(&self, host: &str) -> bool {
+        self.values
             .iter()
-            .map(|value| value.to_ascii_lowercase())
-            .collect();
-        known.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
-        known.dedup();
-        let mut redacted = filtered.to_ascii_lowercase();
-        for value in known {
-            if redacted.contains(&value) {
-                redacted = redacted.replace(&value, "<redacted>");
-            }
-        }
-        let lowercase_id = self.access_key_id.to_ascii_lowercase();
-        if !lowercase_id.is_empty() {
-            redacted = redact_standalone_id(&redacted, &lowercase_id);
-        }
-        clean_value(&redacted, max_chars)
+            .map(String::as_str)
+            .chain(std::iter::once(self.access_key_id))
+            .any(|value| !value.is_empty() && host.contains(&value.to_ascii_lowercase()))
     }
 
     fn clean(&self, value: &str, max_chars: usize) -> Option<String> {
@@ -1270,11 +1250,8 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
 ///
 /// The value is only diagnostic. Only a bare ASCII hostname is accepted: no
 /// scheme, userinfo, port, path, query, fragment, percent escape, or other
-/// URL syntax. The host is ASCII-lowercased first and only then passed to the
-/// request redactor, so a credential can never re-enter diagnostics through
-/// URL case normalization. If redaction changes the hostname, the hint is
-/// dropped instead of returning a redacted non-host. The SDK never follows or
-/// routes to this value.
+/// URL syntax. The ASCII-lowercased host is discarded if it contains a known
+/// request credential. The SDK never follows or routes to this value.
 fn sanitize_service_endpoint(redactor: &Redactor, value: String) -> Option<String> {
     let candidate = value.trim();
     if candidate.is_empty()
@@ -1290,18 +1267,7 @@ fn sanitize_service_endpoint(redactor: &Redactor, value: String) -> Option<Strin
         return None;
     }
     let host = candidate.to_ascii_lowercase();
-    if !valid_service_hostname(&host) {
-        return None;
-    }
-    // Normalize before redaction: the redactor knows the exact request
-    // credentials (including STS), so any reflected value makes the hint
-    // untrustworthy and it is dropped. Matching is case-insensitive because
-    // the host itself was just lowercased.
-    let cleaned = redactor.clean_normalized(&host, 253)?;
-    if cleaned != host || !valid_service_hostname(&cleaned) {
-        return None;
-    }
-    Some(cleaned)
+    (valid_service_hostname(&host) && !redactor.host_contains_credential(&host)).then_some(host)
 }
 
 fn valid_service_hostname(host: &str) -> bool {
@@ -1536,36 +1502,15 @@ mod tests {
         assert_eq!(hint("SyntheticAKID.oss-cn-shanghai.aliyuncs.com"), None);
         assert_eq!(hint("syntheticakid.oss-cn-shanghai.aliyuncs.com"), None);
         assert_eq!(hint("synthetic-token.oss-cn-shanghai.aliyuncs.com"), None);
+        assert_eq!(hint("prefixSYNTHETIC-SECRETsuffix.example.invalid"), None);
+        assert_eq!(hint("prefixSYNTHETIC-TOKENsuffix.example.invalid"), None);
     }
 
     #[test]
-    fn redactor_matches_standalone_ids_case_insensitively_after_normalization() {
+    fn redactor_keeps_exact_case_matching_for_ordinary_diagnostics() {
         let credentials = Credentials::new("SyntheticAKID", "SyntheticSecret")
             .with_security_token("SyntheticToken");
         let redactor = Redactor::new(&credentials);
-        assert_eq!(
-            redactor
-                .clean_normalized("host syntheticakid.aliyuncs.com", 1024)
-                .as_deref(),
-            Some("host <redacted>.aliyuncs.com")
-        );
-        assert_eq!(
-            redactor
-                .clean_normalized("host syntheticsecret.aliyuncs.com", 1024)
-                .as_deref(),
-            Some("host <redacted>.aliyuncs.com")
-        );
-        assert_eq!(
-            redactor
-                .clean_normalized("host synthetictoken.aliyuncs.com", 1024)
-                .as_deref(),
-            Some("host <redacted>.aliyuncs.com")
-        );
-        // An ID embedded inside a larger word is not an access key.
-        assert_eq!(
-            redactor.clean("Already fine", 1024).as_deref(),
-            Some("Already fine")
-        );
         // Ordinary diagnostics keep exact-case matching: an STS-shaped label
         // is not redacted unless it is the actual token.
         assert_eq!(
