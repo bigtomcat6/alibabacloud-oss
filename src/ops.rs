@@ -514,7 +514,8 @@ fn parse_restore_tier(value: &str) -> Option<RestoreTier> {
 /// writable metadata. [`HeadObject::send_with_copy_metadata`] returns `None`
 /// instead of a partial value when the observation cannot be replayed exactly
 /// (for example duplicate user-metadata headers, `x-oss-persistent-headers`,
-/// individual custom persistent headers, or a value that is not valid UTF-8).
+/// individual custom persistent headers, a value that is not valid UTF-8, or
+/// an ambiguous/unsupported server-side encryption observation).
 ///
 /// Loopback tests verify that the SDK sends and signs `Content-Language` when
 /// present. OSS acceptance of this header on `CopyObject` has not been verified.
@@ -641,18 +642,104 @@ fn copy_metadata_header(headers: &HeaderMap, name: &str) -> Result<Option<String
     Ok(Some(text.to_owned()))
 }
 
+/// Read one encryption header that must occur at most once and be valid UTF-8.
+///
+/// Returns the raw, untrimmed value, or `Err(())` when the header is
+/// duplicated or cannot be decoded losslessly. The caller compares this with
+/// the ordinary parsed value, so any difference (trim, control filtering,
+/// truncation, or lossy decode) fails closed; the ordinary
+/// [`HeadObject::send`] observation is intentionally unchanged.
+fn exact_encryption_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ()> {
+    let mut values = headers.get_all(name).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    let text = std::str::from_utf8(value.as_bytes()).map_err(|_| ())?;
+    Ok(Some(text))
+}
+
+/// Whether the server-side encryption observation is exactly replayable.
+///
+/// A metadata replay never carries encryption: `CopyObject` drops it unless
+/// the caller sets it explicitly. The exact snapshot is therefore withheld
+/// when a HEAD observation contains encryption that ordinary HEAD would lose
+/// or that this slice does not support:
+///
+/// - an orphan `x-oss-server-side-encryption-key-id` with no algorithm;
+/// - `AES256` with a key id (`AES256` has no key id);
+/// - `KMS` without exactly one non-empty key id;
+/// - duplicate, empty, or non-UTF-8 encryption headers;
+/// - an algorithm outside `AES256`/`KMS`;
+/// - any `x-oss-server-side-data-encryption`, which is a separate manual path.
+///
+/// The gate compares the raw header bytes with the value the ordinary parser
+/// and the COPY request would use. A raw/parsed mismatch fails closed even when
+/// the trimmed raw text looks supported: an algorithm or key id that only
+/// matches after trimming, truncation at the parser cap, or control filtering
+/// would otherwise let the snapshot pass while the copy used a different
+/// algorithm or key.
+///
+/// Supported and exact: no encryption header (plaintext), `AES256` without a
+/// key id, and `KMS` with one exact key id whose raw bytes equal the parsed id.
+fn replayable_encryption(headers: &HeaderMap) -> bool {
+    if headers.contains_key("x-oss-server-side-data-encryption") {
+        return false;
+    }
+    let Ok(algorithm_raw) = exact_encryption_header(headers, "x-oss-server-side-encryption") else {
+        return false;
+    };
+    let Ok(key_id_raw) = exact_encryption_header(headers, "x-oss-server-side-encryption-key-id")
+    else {
+        return false;
+    };
+    // The raw value must be reproducible unchanged on the COPY request. Reuse
+    // the same exactness check the metadata replay uses.
+    if algorithm_raw.is_some_and(|value| HeaderValue::from_str(value).is_err())
+        || key_id_raw.is_some_and(|value| HeaderValue::from_str(value).is_err())
+    {
+        return false;
+    }
+    // Compare against the proven ordinary parser so the gate cannot accept an
+    // observation that HEAD would clean, truncate, or decode differently.
+    match parse_encryption(headers) {
+        None => algorithm_raw.is_none() && key_id_raw.is_none(),
+        Some(encryption) => {
+            if algorithm_raw != Some(encryption.as_str()) {
+                return false;
+            }
+            match encryption {
+                ServerSideEncryption::Aes256 => key_id_raw.is_none(),
+                ServerSideEncryption::Kms {
+                    key_id: Some(key_id),
+                } => !key_id.is_empty() && key_id_raw == Some(key_id.as_str()),
+                _ => false,
+            }
+        }
+    }
+}
+
 /// Build the exact replayable metadata snapshot from a HEAD response.
 ///
 /// Returns `None` when any writable metadata cannot be reproduced exactly:
 /// duplicate standard or `x-oss-meta-*` headers, an empty metadata name,
 /// non-UTF-8 or otherwise unsendable header bytes, the documented
-/// `x-oss-persistent-headers` custom-header bundle, or any response header
-/// outside the strict protocol/service allowlist. Custom persistent metadata
-/// can be returned individually rather than only in the bundle (the official
-/// example emits `myheader1: myvalue1`), so an unknown header is treated as
-/// unreplayable instead of being echoed. `None` must never be replaced by a
-/// lossy or partial metadata map.
+/// `x-oss-persistent-headers` custom-header bundle, any response header
+/// outside the strict protocol/service allowlist, or an ambiguous/unsupported
+/// server-side encryption observation (see [`replayable_encryption`]).
+/// Custom persistent metadata can be returned individually rather than only in
+/// the bundle (the official example emits `myheader1: myvalue1`), so an unknown
+/// header is treated as unreplayable instead of being echoed. `None` must never
+/// be replaced by a lossy or partial metadata map.
 fn replayable_copy_metadata(headers: &HeaderMap) -> Option<CopyObjectMetadata> {
+    // Encryption is never inferred from a snapshot. Fail closed instead of
+    // returning a metadata snapshot for an object whose protection ordinary
+    // HEAD would lose.
+    if !replayable_encryption(headers) {
+        return None;
+    }
     // Fail closed before reading any replayable value: an unknown response
     // header may be custom persistent metadata. Never echo it.
     for name in headers.keys() {
@@ -1469,12 +1556,19 @@ impl<'a> HeadObject<'a> {
     /// headers can be sent unchanged by the SDK with
     /// [`CopyObject::preserve_metadata`]. It is `None` for duplicate headers,
     /// non-UTF-8 or otherwise unrepresentable values, an empty metadata name,
-    /// `x-oss-persistent-headers`, or any unknown response header that could be
-    /// individual custom persistent metadata.
+    /// `x-oss-persistent-headers`, any unknown response header that could be
+    /// individual custom persistent metadata, or an ambiguous/unsupported
+    /// server-side encryption observation: an orphan
+    /// `x-oss-server-side-encryption-key-id`, `AES256` with a key id, `KMS`
+    /// without exactly one non-empty key id, duplicate/empty/non-UTF-8
+    /// encryption headers, another algorithm, or any
+    /// `x-oss-server-side-data-encryption`. Supported and exact are plaintext
+    /// (absent), `AES256` without a key id, and `KMS` with one exact key id.
     ///
     /// The snapshot excludes encryption, ACL, and tags; see
     /// [`CopyObjectMetadata`]. This is the same single HEAD request as
-    /// [`Self::send`], not a new OSS operation.
+    /// [`Self::send`], not a new OSS operation. [`Self::send`] is intentionally
+    /// unchanged and still reports what the typed response can represent.
     pub async fn send_with_copy_metadata(
         self,
     ) -> Result<(HeadObjectResponse, Option<CopyObjectMetadata>), Error> {
@@ -3529,5 +3623,212 @@ mod tests {
             HeaderValue::from_bytes(&[0xc3, 0x28]).unwrap(),
         );
         assert_eq!(replayable_copy_metadata(&headers), None);
+    }
+
+    #[test]
+    fn copy_metadata_gates_on_exactly_replayable_encryption() {
+        let base = |headers: &mut HeaderMap| {
+            headers.append("content-type", HeaderValue::from_str("text/plain").unwrap());
+        };
+
+        // Plaintext: no encryption headers at all is a supported, exact
+        // observation.
+        let mut headers = HeaderMap::new();
+        base(&mut headers);
+        assert!(replayable_copy_metadata(&headers).is_some());
+
+        // AES256 without a key id is supported; there is no key id to lose.
+        let mut headers = HeaderMap::new();
+        base(&mut headers);
+        headers.append(
+            "x-oss-server-side-encryption",
+            HeaderValue::from_static("AES256"),
+        );
+        assert!(replayable_copy_metadata(&headers).is_some());
+
+        // KMS with one exact, non-empty key id is supported.
+        let mut headers = HeaderMap::new();
+        base(&mut headers);
+        headers.append(
+            "x-oss-server-side-encryption",
+            HeaderValue::from_static("KMS"),
+        );
+        headers.append(
+            "x-oss-server-side-encryption-key-id",
+            HeaderValue::from_static("kms-key-1"),
+        );
+        assert!(replayable_copy_metadata(&headers).is_some());
+
+        // A raw algorithm that only matches after trimming is not the wire
+        // value the ordinary parser and COPY request use.
+        for raw in [" AES256 ", "AES256\t", "\tAES256"] {
+            let mut headers = HeaderMap::new();
+            base(&mut headers);
+            headers.append(
+                "x-oss-server-side-encryption",
+                HeaderValue::from_str(raw).unwrap(),
+            );
+            assert_eq!(replayable_copy_metadata(&headers), None, "{raw:?}");
+        }
+
+        // The ordinary parser truncates before trimming; padding past the cap
+        // can hide the algorithm while the trimmed raw text still looks valid.
+        let padded_algorithm = format!("{}AES256", "\u{a0}".repeat(1024));
+        let mut headers = HeaderMap::new();
+        base(&mut headers);
+        headers.append(
+            "x-oss-server-side-encryption",
+            HeaderValue::from_bytes(padded_algorithm.as_bytes()).unwrap(),
+        );
+        assert_eq!(replayable_copy_metadata(&headers), None);
+
+        // A KMS key id is replayed verbatim; raw/parsed differences such as
+        // trimming, internal control filtering, or parser truncation would
+        // copy a different key.
+        for raw in [
+            " key-1 ".to_owned(),
+            "key-\tid".to_owned(),
+            "k".repeat(1025),
+        ] {
+            let mut headers = HeaderMap::new();
+            base(&mut headers);
+            headers.append(
+                "x-oss-server-side-encryption",
+                HeaderValue::from_static("KMS"),
+            );
+            headers.append(
+                "x-oss-server-side-encryption-key-id",
+                HeaderValue::from_str(&raw).unwrap(),
+            );
+            assert_eq!(replayable_copy_metadata(&headers), None, "{raw:?}");
+        }
+
+        // The parser cap itself is not a mismatch when the raw id is exactly
+        // the parsed id and sends unchanged.
+        let max_key_id = "k".repeat(1024);
+        let mut headers = HeaderMap::new();
+        base(&mut headers);
+        headers.append(
+            "x-oss-server-side-encryption",
+            HeaderValue::from_static("KMS"),
+        );
+        headers.append(
+            "x-oss-server-side-encryption-key-id",
+            HeaderValue::from_str(&max_key_id).unwrap(),
+        );
+        assert!(replayable_copy_metadata(&headers).is_some());
+
+        // An orphan key id has no algorithm binding it; ordinary HEAD would
+        // lose it, so no replay snapshot is offered.
+        let mut headers = HeaderMap::new();
+        base(&mut headers);
+        headers.append(
+            "x-oss-server-side-encryption-key-id",
+            HeaderValue::from_static("kms-key-1"),
+        );
+        assert_eq!(replayable_copy_metadata(&headers), None);
+
+        // AES256 with a key id would silently drop the key id on replay.
+        let mut headers = HeaderMap::new();
+        base(&mut headers);
+        headers.append(
+            "x-oss-server-side-encryption",
+            HeaderValue::from_static("AES256"),
+        );
+        headers.append(
+            "x-oss-server-side-encryption-key-id",
+            HeaderValue::from_static("kms-key-1"),
+        );
+        assert_eq!(replayable_copy_metadata(&headers), None);
+
+        // KMS without a key id cannot be reproduced exactly.
+        let mut headers = HeaderMap::new();
+        base(&mut headers);
+        headers.append(
+            "x-oss-server-side-encryption",
+            HeaderValue::from_static("KMS"),
+        );
+        assert_eq!(replayable_copy_metadata(&headers), None);
+
+        // An empty encryption header is ambiguous presence, not plaintext.
+        let mut headers = HeaderMap::new();
+        base(&mut headers);
+        headers.append("x-oss-server-side-encryption", HeaderValue::from_static(""));
+        assert_eq!(replayable_copy_metadata(&headers), None);
+
+        let mut headers = HeaderMap::new();
+        base(&mut headers);
+        headers.append(
+            "x-oss-server-side-encryption",
+            HeaderValue::from_static("KMS"),
+        );
+        headers.append(
+            "x-oss-server-side-encryption-key-id",
+            HeaderValue::from_static(""),
+        );
+        assert_eq!(replayable_copy_metadata(&headers), None);
+
+        // Duplicate encryption headers are ambiguous; ordinary HEAD keeps only
+        // the first value.
+        for duplicate in [
+            "x-oss-server-side-encryption",
+            "x-oss-server-side-encryption-key-id",
+        ] {
+            let mut headers = HeaderMap::new();
+            base(&mut headers);
+            headers.append(
+                "x-oss-server-side-encryption",
+                HeaderValue::from_static("KMS"),
+            );
+            headers.append(
+                "x-oss-server-side-encryption-key-id",
+                HeaderValue::from_static("kms-key-1"),
+            );
+            headers.append(duplicate, HeaderValue::from_static("duplicate"));
+            assert_eq!(replayable_copy_metadata(&headers), None, "{duplicate}");
+        }
+
+        // Non-UTF-8 encryption bytes cannot be observed exactly.
+        for undecodable in [
+            "x-oss-server-side-encryption",
+            "x-oss-server-side-encryption-key-id",
+        ] {
+            let mut headers = HeaderMap::new();
+            base(&mut headers);
+            headers.append(
+                "x-oss-server-side-encryption",
+                HeaderValue::from_static("KMS"),
+            );
+            headers.append(
+                "x-oss-server-side-encryption-key-id",
+                HeaderValue::from_static("kms-key-1"),
+            );
+            headers.append(undecodable, HeaderValue::from_bytes(&[0xc3, 0x28]).unwrap());
+            assert_eq!(replayable_copy_metadata(&headers), None, "{undecodable}");
+        }
+
+        // Server-side data encryption is a separate manual path; any
+        // presence, including an empty value, declines the replay snapshot.
+        for value in ["SM4", ""] {
+            let mut headers = HeaderMap::new();
+            base(&mut headers);
+            headers.append(
+                "x-oss-server-side-data-encryption",
+                HeaderValue::from_str(value).unwrap(),
+            );
+            assert_eq!(replayable_copy_metadata(&headers), None);
+        }
+
+        // Algorithms outside the supported replay set are unsupported even
+        // when ordinary HEAD models them faithfully.
+        for value in ["SM4", "custom"] {
+            let mut headers = HeaderMap::new();
+            base(&mut headers);
+            headers.append(
+                "x-oss-server-side-encryption",
+                HeaderValue::from_str(value).unwrap(),
+            );
+            assert_eq!(replayable_copy_metadata(&headers), None, "{value}");
+        }
     }
 }

@@ -152,8 +152,18 @@ is an exact snapshot of the writable metadata seen by that HEAD: raw
 `Cache-Control`, `Expires` and `x-oss-meta-*` values. It returns `None` instead
 of a lossy or partial map when the observation cannot be replayed exactly:
 duplicate headers, non-UTF-8 or otherwise unsendable values, an empty metadata
-name, `x-oss-persistent-headers`, or **any response header outside the strict
-protocol/service allowlist**. Custom persistent metadata can be returned
+name, `x-oss-persistent-headers`, **any response header outside the strict
+protocol/service allowlist**, or an ambiguous/unsupported server-side
+encryption observation. The supported, exact encryption observations are
+plaintext (all encryption headers absent), `AES256` without a key id, and
+`KMS` with one exact non-empty key id. An orphan
+`x-oss-server-side-encryption-key-id`, `AES256` with a key id, `KMS` without a
+key id, duplicate/empty/non-UTF-8 encryption headers, another algorithm, any
+`x-oss-server-side-data-encryption`, or a raw/parsed encryption mismatch makes the
+snapshot `None`. A mismatch includes trimming-only matches, control-character
+filtering, and parser-cap truncation: the raw algorithm must equal the wire
+algorithm the ordinary parser and COPY request use, and the raw KMS key id must
+equal the parsed id and be sendable unchanged; ordinary `send()` is unchanged. Custom persistent metadata can be returned
 individually rather than only in the bundle (the official Ali OSS example at
 <https://developer.aliyun.com/article/499171> emits `myheader1: myvalue1`), so an
 unknown header fails closed and is never echoed. No HEAD observation field is
@@ -408,7 +418,12 @@ Tests are hermetic:
   `x-oss-persistent-headers` and for a single custom response header with no
   bundle, an unchanged plain-copy default, replay-scoped empty/case-duplicate
   name rejection, and local rejection of `ObjectAcl::Unknown` before any
-  request.
+  request. Signed HEAD checks cover supported plaintext, `AES256` without a key
+  id, and exact-key-id `KMS`; the snapshot is `None` for an orphan key id,
+  `AES256` with a key id, `KMS` without a key id, duplicate/empty/non-UTF-8
+  encryption headers, another algorithm, any data-encryption header, and any
+  raw/parsed mismatch (trimming-only matches, internal-control filtering, or
+  parser-cap truncation). Ordinary `send()` remains unchanged.
 
 No real credentials, no real OSS endpoint, and no billable request are used.
 
