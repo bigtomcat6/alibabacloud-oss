@@ -58,6 +58,56 @@ impl std::fmt::Display for StorageClass {
     }
 }
 
+/// Object ACL reported by `GetObjectAcl`.
+///
+/// `Default` is the documented wire value meaning the object inherits its
+/// bucket ACL. It is deliberately distinct from `Private`; an unrecognized
+/// `Grant` is [`ObjectAcl::Unknown`] and is never coerced to `Default`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ObjectAcl {
+    /// `default`: the object inherits the bucket ACL.
+    Default,
+    Private,
+    PublicRead,
+    PublicReadWrite,
+    /// A `Grant` value this version does not model. The exact wire text is
+    /// retained in [`GetObjectAclResponse::raw_acl`].
+    Unknown,
+}
+
+impl ObjectAcl {
+    /// The wire value for a documented ACL, or `"unknown"` for an unmodeled
+    /// value. This SDK only reads ACLs; it never sends this string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Private => "private",
+            Self::PublicRead => "public-read",
+            Self::PublicReadWrite => "public-read-write",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Parse a `Grant` value. Only the exact documented values map to a known
+    /// ACL; every other value, including malformed or differently-cased text,
+    /// becomes [`ObjectAcl::Unknown`].
+    pub fn parse(value: &str) -> Self {
+        match value.trim() {
+            "default" => Self::Default,
+            "private" => Self::Private,
+            "public-read" => Self::PublicRead,
+            "public-read-write" => Self::PublicReadWrite,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl std::fmt::Display for ObjectAcl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Server-side encryption algorithm used for a request and reported back by
 /// OSS. Values not modeled by this version are surfaced as `Other` rather than
 /// being silently coerced.
@@ -500,6 +550,79 @@ impl HeadObjectResponse {
     }
 }
 
+/// Response of a successful `GetObjectAcl`.
+///
+/// This reads the current object version; the SDK does not send `versionId`.
+/// The response deliberately does not implement `Default`, so a caller must
+/// handle `acl` explicitly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GetObjectAclResponse {
+    pub acl: ObjectAcl,
+    /// The exact trimmed `Grant` text when `acl` is [`ObjectAcl::Unknown`].
+    /// A missing or malformed document is an error, not an empty default.
+    pub raw_acl: Option<String>,
+    pub owner_id: Option<String>,
+    pub owner_display_name: Option<String>,
+    pub diagnostics: Diagnostics,
+}
+
+fn parse_object_acl(
+    root: &xml::Node,
+    status: reqwest::StatusCode,
+    diagnostics: Diagnostics,
+) -> Result<GetObjectAclResponse, Error> {
+    let fail = |detail: &'static str| {
+        decode_unknown(
+            Operation::GetObjectAcl,
+            Some(status),
+            diagnostics.clone(),
+            detail,
+        )
+    };
+    if root.name != "AccessControlPolicy" {
+        return Err(fail("unexpected GetObjectAcl response document"));
+    }
+    if !root.text.trim().is_empty() {
+        return Err(fail(
+            "GetObjectAcl response has text outside AccessControlList",
+        ));
+    }
+    let access_control_lists: Vec<&xml::Node> = root.children_named("AccessControlList").collect();
+    if access_control_lists.len() != 1 {
+        return Err(fail(
+            "GetObjectAcl response must contain exactly one AccessControlList",
+        ));
+    }
+    if !access_control_lists[0].text.trim().is_empty() {
+        return Err(fail("GetObjectAcl AccessControlList has unexpected text"));
+    }
+    let grants: Vec<&xml::Node> = access_control_lists[0].children_named("Grant").collect();
+    if grants.len() != 1 {
+        return Err(fail("GetObjectAcl response must contain exactly one Grant"));
+    }
+    let grant = grants[0];
+    if !grant.children.is_empty() {
+        return Err(fail("GetObjectAcl Grant must be plain text"));
+    }
+    let value = grant.text.trim();
+    if value.is_empty() {
+        return Err(fail("GetObjectAcl Grant is empty"));
+    }
+    let acl = ObjectAcl::parse(value);
+    let owner = root.children_named("Owner").next();
+    Ok(GetObjectAclResponse {
+        acl,
+        raw_acl: (acl == ObjectAcl::Unknown).then(|| value.to_owned()),
+        owner_id: owner
+            .and_then(|owner| owner.child_text("ID"))
+            .map(ToOwned::to_owned),
+        owner_display_name: owner
+            .and_then(|owner| owner.child_text("DisplayName"))
+            .map(ToOwned::to_owned),
+        diagnostics,
+    })
+}
+
 /// Response of a successful `CopyObject`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CopyObjectResponse {
@@ -681,6 +804,19 @@ impl Client {
     /// Fetch object metadata without downloading content.
     pub fn head_object<'a>(&'a self, bucket: &'a str, key: &'a str) -> HeadObject<'a> {
         HeadObject {
+            client: self,
+            bucket,
+            key,
+        }
+    }
+
+    /// Read the current version's object ACL.
+    ///
+    /// Read-only. `default` (inherits the bucket ACL) is kept distinct from
+    /// `private`; an unmodeled `Grant` is surfaced as [`ObjectAcl::Unknown`],
+    /// never as `default`. The SDK does not send `versionId`.
+    pub fn get_object_acl<'a>(&'a self, bucket: &'a str, key: &'a str) -> GetObjectAcl<'a> {
+        GetObjectAcl {
             client: self,
             bucket,
             key,
@@ -1101,6 +1237,50 @@ impl<'a> HeadObject<'a> {
             transition_time: header_string(headers, "x-oss-transition-time"),
             diagnostics: success.diagnostics,
         })
+    }
+}
+
+/// Builder for [`Client::get_object_acl`].
+#[must_use = "call .send().await to read the object ACL"]
+pub struct GetObjectAcl<'a> {
+    client: &'a Client,
+    bucket: &'a str,
+    key: &'a str,
+}
+
+impl<'a> GetObjectAcl<'a> {
+    /// Send the request. The SDK never retries.
+    pub async fn send(self) -> Result<GetObjectAclResponse, Error> {
+        validate_bucket(Operation::GetObjectAcl, self.bucket)?;
+        validate_key(Operation::GetObjectAcl, self.key)?;
+        let mut request = PreparedRequest::new(
+            Operation::GetObjectAcl,
+            Method::GET,
+            self.bucket,
+            Some(self.key),
+        );
+        request.query("acl", None);
+        let success = self.client.execute(request).await?;
+        if success.status != reqwest::StatusCode::OK {
+            // OSS documents 200 for GetObjectACL. Any other 2xx status is an
+            // unexpected response, not a successful ACL read.
+            return Err(decode_unknown(
+                Operation::GetObjectAcl,
+                Some(success.status),
+                success.diagnostics.clone(),
+                "unexpected GetObjectAcl HTTP status",
+            ));
+        }
+        let diagnostics = success.diagnostics.clone();
+        let root = xml::parse(&success.body).map_err(|error| {
+            decode_unknown(
+                Operation::GetObjectAcl,
+                Some(success.status),
+                diagnostics.clone(),
+                error.message(),
+            )
+        })?;
+        parse_object_acl(&root, success.status, diagnostics)
     }
 }
 
@@ -2800,5 +2980,78 @@ mod tests {
             .unwrap(),
             "<RestoreRequest><Days>30</Days><JobParameters><Tier>Expedited</Tier></JobParameters></RestoreRequest>"
         );
+    }
+
+    #[test]
+    fn object_acl_parse_is_exact_and_never_falls_back_to_default() {
+        assert_eq!(ObjectAcl::parse("default"), ObjectAcl::Default);
+        assert_eq!(ObjectAcl::parse("private"), ObjectAcl::Private);
+        assert_eq!(ObjectAcl::parse("public-read"), ObjectAcl::PublicRead);
+        assert_eq!(
+            ObjectAcl::parse("public-read-write"),
+            ObjectAcl::PublicReadWrite
+        );
+        assert_eq!(ObjectAcl::parse(" public-read "), ObjectAcl::PublicRead);
+
+        for value in [
+            "authenticated-read",
+            "PUBLIC-READ",
+            "Private",
+            "Default",
+            "",
+            " ",
+            "public-read-write-extra",
+        ] {
+            let acl = ObjectAcl::parse(value);
+            assert_eq!(acl, ObjectAcl::Unknown, "value {value:?}");
+            assert_ne!(acl, ObjectAcl::Default, "value {value:?}");
+        }
+    }
+
+    #[test]
+    fn object_acl_xml_requires_one_grant_and_keeps_unknown_raw() {
+        let diagnostics = crate::error::Diagnostics::default();
+        let root = xml::parse(
+            br#"<AccessControlPolicy xmlns="https://example.test/">
+                <Owner><ID>owner-1</ID><DisplayName>owner name</DisplayName></Owner>
+                <AccessControlList><Grant>public-read </Grant></AccessControlList>
+            </AccessControlPolicy>"#,
+        )
+        .unwrap();
+        let parsed = parse_object_acl(&root, reqwest::StatusCode::OK, diagnostics.clone()).unwrap();
+        assert_eq!(parsed.acl, ObjectAcl::PublicRead);
+        assert!(parsed.raw_acl.is_none());
+        assert_eq!(parsed.owner_id.as_deref(), Some("owner-1"));
+        assert_eq!(parsed.owner_display_name.as_deref(), Some("owner name"));
+
+        let root = xml::parse(
+            br#"<AccessControlPolicy><AccessControlList><Grant>authenticated-read</Grant></AccessControlList></AccessControlPolicy>"#,
+        )
+        .unwrap();
+        let parsed = parse_object_acl(&root, reqwest::StatusCode::OK, diagnostics.clone()).unwrap();
+        assert_eq!(parsed.acl, ObjectAcl::Unknown);
+        assert_ne!(parsed.acl, ObjectAcl::Default);
+        assert_eq!(parsed.raw_acl.as_deref(), Some("authenticated-read"));
+
+        for malformed in [
+            r#"<AccessControlPolicy><Owner><ID>owner-1</ID></Owner></AccessControlPolicy>"#,
+            r#"<AccessControlPolicy><AccessControlList><Grant> </Grant></AccessControlList></AccessControlPolicy>"#,
+            r#"<AccessControlPolicy><AccessControlList><Grant>private</Grant><Grant>public-read</Grant></AccessControlList></AccessControlPolicy>"#,
+            r#"<AccessControlPolicy><AccessControlList><Grant><Name>private</Name></Grant></AccessControlList></AccessControlPolicy>"#,
+            r#"<AccessControlPolicyX><AccessControlList><Grant>private</Grant></AccessControlList></AccessControlPolicyX>"#,
+            r#"<AccessControlPolicy>junk<AccessControlList><Grant>private</Grant></AccessControlList></AccessControlPolicy>"#,
+            r#"<AccessControlPolicy><AccessControlList>junk<Grant>private</Grant></AccessControlList></AccessControlPolicy>"#,
+        ] {
+            let root = xml::parse(malformed.as_bytes()).unwrap();
+            match parse_object_acl(&root, reqwest::StatusCode::OK, diagnostics.clone()) {
+                Err(Error::OutcomeUnknown(unknown)) => {
+                    assert_eq!(unknown.operation, Operation::GetObjectAcl);
+                    assert_eq!(unknown.phase, crate::error::UnknownPhase::Decode);
+                    assert_eq!(unknown.http_status, Some(200));
+                    assert!(!unknown.may_have_applied);
+                }
+                other => panic!("expected a decode error for {malformed:?}, got {other:?}"),
+            }
+        }
     }
 }

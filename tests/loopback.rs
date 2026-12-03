@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use oss_native_sdk::{
-    Client, CompletedPart, Credentials, Error, RestoreOutcome, RestoreState, StorageClass,
-    VersioningStatus,
+    Client, CompletedPart, Credentials, Error, ObjectAcl, RestoreOutcome, RestoreState,
+    StorageClass, VersioningStatus,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -3357,4 +3357,219 @@ async fn get_object_zero_length_body_streams_empty() {
         received.extend_from_slice(&chunk.unwrap());
     }
     assert!(received.is_empty());
+}
+
+#[tokio::test]
+async fn get_object_acl_sends_signed_subresource_and_parses_owner_and_grant() {
+    let body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<AccessControlPolicy>
+  <Owner>
+    <ID>owner-1</ID>
+    <DisplayName>owner name</DisplayName>
+  </Owner>
+  <AccessControlList>
+    <Grant>public-read </Grant>
+  </AccessControlList>
+</AccessControlPolicy>"#;
+    let server = mock(vec![ok(&[("x-oss-request-id", "acl-1")], body)]).await;
+
+    let result = server
+        .client
+        .get_object_acl("bucket-ok", "dir/对象 a+b%.txt")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(result.acl, ObjectAcl::PublicRead);
+    assert!(result.raw_acl.is_none());
+    assert_eq!(result.owner_id.as_deref(), Some("owner-1"));
+    assert_eq!(result.owner_display_name.as_deref(), Some("owner name"));
+    assert_eq!(result.diagnostics.request_id.as_deref(), Some("acl-1"));
+
+    let requests = server.requests.lock().unwrap();
+    let request = &requests[0];
+    assert_eq!(request.method(), "GET");
+    assert_eq!(
+        request.path(),
+        "/bucket-ok/dir/%E5%AF%B9%E8%B1%A1%20a%2Bb%25.txt?acl"
+    );
+    assert!(request.body.is_empty());
+    let signed = sign_with(
+        request,
+        "GET",
+        "/bucket-ok/dir/%E5%AF%B9%E8%B1%A1%20a%2Bb%25.txt",
+        &[],
+    );
+    assert_eq!(signed.authorization, request.authorization());
+}
+
+#[tokio::test]
+async fn get_object_acl_keeps_all_documented_values_distinct() {
+    let responses = [
+        ("default", ObjectAcl::Default),
+        ("private", ObjectAcl::Private),
+        ("public-read", ObjectAcl::PublicRead),
+        ("public-read-write", ObjectAcl::PublicReadWrite),
+    ];
+    let mut server_responses = Vec::new();
+    for (wire, _) in responses {
+        server_responses.push(ok(
+            &[("x-oss-request-id", "acl-value")],
+            &format!(
+                "<AccessControlPolicy><AccessControlList><Grant>{wire}</Grant></AccessControlList></AccessControlPolicy>"
+            ),
+        ));
+    }
+    let server = mock(server_responses).await;
+
+    for (wire, expected) in responses {
+        let result = server
+            .client
+            .get_object_acl("bucket-ok", "k")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.acl, expected, "wire value {wire:?}");
+        assert!(result.raw_acl.is_none(), "wire value {wire:?}");
+        assert_ne!(result.acl, ObjectAcl::Unknown, "wire value {wire:?}");
+    }
+}
+
+#[tokio::test]
+async fn get_object_acl_unknown_grant_is_unknown_not_default() {
+    let body = r#"<AccessControlPolicy>
+  <Owner><ID>owner-1</ID><DisplayName>owner</DisplayName></Owner>
+  <AccessControlList><Grant>authenticated-read</Grant></AccessControlList>
+</AccessControlPolicy>"#;
+    let server = mock(vec![ok(&[("x-oss-request-id", "acl-unknown")], body)]).await;
+
+    let result = server
+        .client
+        .get_object_acl("bucket-ok", "k")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(result.acl, ObjectAcl::Unknown);
+    assert_ne!(result.acl, ObjectAcl::Default);
+    assert_eq!(result.raw_acl.as_deref(), Some("authenticated-read"));
+}
+
+#[tokio::test]
+async fn get_object_acl_malformed_documents_are_decode_errors_not_default() {
+    let bodies = [
+        r#"<AccessControlPolicy><Owner><ID>owner-1</ID></Owner></AccessControlPolicy>"#,
+        r#"<AccessControlPolicy><AccessControlList><Grant> </Grant></AccessControlList></AccessControlPolicy>"#,
+        r#"<AccessControlPolicy><AccessControlList><Grant>private</Grant><Grant>public-read</Grant></AccessControlList></AccessControlPolicy>"#,
+        r#"<AccessControlPolicy><AccessControlList><Grant><Name>private</Name></Grant></AccessControlList></AccessControlPolicy>"#,
+        r#"<AccessControlPolicyX><AccessControlList><Grant>private</Grant></AccessControlList></AccessControlPolicyX>"#,
+        r#"<AccessControlPolicy><AccessControlList><Grant>private</Grant>"#,
+        // Only literal XML whitespace is allowed as text outside the root.
+        r#"<AccessControlPolicy><AccessControlList><Grant>private</Grant></AccessControlList></AccessControlPolicy>junk"#,
+        r#"junk<AccessControlPolicy><AccessControlList><Grant>private</Grant></AccessControlList></AccessControlPolicy>"#,
+        r#"<![CDATA[junk]]><AccessControlPolicy><AccessControlList><Grant>private</Grant></AccessControlList></AccessControlPolicy>"#,
+        r#"<AccessControlPolicy><AccessControlList><Grant>private</Grant></AccessControlList></AccessControlPolicy><![CDATA[ ]]>"#,
+        r#"<AccessControlPolicy><AccessControlList><Grant>private</Grant></AccessControlList></AccessControlPolicy>&#x20;"#,
+        // Stray non-whitespace text where the documented shape has none.
+        r#"<AccessControlPolicy>junk<AccessControlList><Grant>private</Grant></AccessControlList></AccessControlPolicy>"#,
+        r#"<AccessControlPolicy><AccessControlList>junk<Grant>private</Grant></AccessControlList></AccessControlPolicy>"#,
+    ];
+    let server = mock(
+        bodies
+            .iter()
+            .map(|body| ok(&[("x-oss-request-id", "acl-bad")], body))
+            .collect(),
+    )
+    .await;
+
+    for body in bodies {
+        let error = server
+            .client
+            .get_object_acl("bucket-ok", "k")
+            .send()
+            .await
+            .unwrap_err();
+        match error {
+            Error::OutcomeUnknown(unknown) => {
+                assert_eq!(unknown.operation, oss_native_sdk::Operation::GetObjectAcl);
+                assert_eq!(unknown.phase, oss_native_sdk::UnknownPhase::Decode);
+                assert_eq!(unknown.http_status, Some(200));
+                assert_eq!(unknown.diagnostics.request_id.as_deref(), Some("acl-bad"));
+                assert!(!unknown.may_have_applied);
+            }
+            other => panic!("expected a decode error for {body:?}, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn get_object_acl_allows_whitespace_outside_the_root() {
+    let body = "\n  <AccessControlPolicy>\n    <AccessControlList><Grant>private</Grant></AccessControlList>\n  </AccessControlPolicy>\n";
+    let server = mock(vec![ok(&[("x-oss-request-id", "acl-ws")], body)]).await;
+
+    let result = server
+        .client
+        .get_object_acl("bucket-ok", "k")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(result.acl, ObjectAcl::Private);
+}
+
+#[tokio::test]
+async fn get_object_acl_requires_documented_200_status() {
+    let valid_body = r#"<AccessControlPolicy><AccessControlList><Grant>private</Grant></AccessControlList></AccessControlPolicy>"#;
+    let server = mock(vec![
+        response("204 No Content", &[("x-oss-request-id", "acl-204")], ""),
+        response(
+            "206 Partial Content",
+            &[("x-oss-request-id", "acl-206")],
+            valid_body,
+        ),
+    ])
+    .await;
+
+    for expected_status in [204u16, 206] {
+        let error = server
+            .client
+            .get_object_acl("bucket-ok", "k")
+            .send()
+            .await
+            .unwrap_err();
+        match error {
+            Error::OutcomeUnknown(unknown) => {
+                assert_eq!(unknown.operation, oss_native_sdk::Operation::GetObjectAcl);
+                assert_eq!(unknown.phase, oss_native_sdk::UnknownPhase::Decode);
+                assert_eq!(unknown.http_status, Some(expected_status));
+                assert_eq!(
+                    unknown.diagnostics.request_id.as_deref(),
+                    Some(if expected_status == 204 {
+                        "acl-204"
+                    } else {
+                        "acl-206"
+                    })
+                );
+                assert!(!unknown.may_have_applied);
+            }
+            other => panic!("expected a decode error for {expected_status}, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn get_object_acl_service_error_keeps_request_id_and_ec() {
+    let body = r#"<Error><Code>AccessDenied</Code><Message>only the bucket owner can read this ACL</Message><RequestId>acl-request-7</RequestId><EC>0003-00000905</EC></Error>"#;
+    let server = mock(vec![response("403 Forbidden", &[], body)]).await;
+
+    let error = server
+        .client
+        .get_object_acl("bucket-ok", "k")
+        .send()
+        .await
+        .unwrap_err();
+    let service = error.service().expect("service error");
+    assert!(service.is_access_denied());
+    assert_eq!(service.request_id.as_deref(), Some("acl-request-7"));
+    assert_eq!(service.ec.as_deref(), Some("0003-00000905"));
+    assert!(!error.is_ambiguous_mutation());
 }
