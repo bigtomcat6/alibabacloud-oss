@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::Method;
 
 use crate::client::{
@@ -77,7 +77,11 @@ pub enum ObjectAcl {
 
 impl ObjectAcl {
     /// The wire value for a documented ACL, or `"unknown"` for an unmodeled
-    /// value. This SDK only reads ACLs; it never sends this string.
+    /// value.
+    ///
+    /// `CopyObject::object_acl` sends the documented values as
+    /// `x-oss-object-acl` and rejects [`ObjectAcl::Unknown`] before any
+    /// request, so `"unknown"` is never transmitted.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Default => "default",
@@ -502,6 +506,204 @@ fn parse_restore_tier(value: &str) -> Option<RestoreTier> {
     }
 }
 
+/// Exact object metadata observed by `HeadObject` that `CopyObject` can replay
+/// when it sends `x-oss-metadata-directive: REPLACE`.
+///
+/// The values are the raw response header text, not normalized copies: they
+/// are preserved exactly so a same-key copy can restore the source object's
+/// writable metadata. [`HeadObject::send_with_copy_metadata`] returns `None`
+/// instead of a partial value when the observation cannot be replayed exactly
+/// (for example duplicate user-metadata headers, `x-oss-persistent-headers`,
+/// individual custom persistent headers, or a value that is not valid UTF-8).
+///
+/// Loopback tests verify that the SDK sends and signs `Content-Language` when
+/// present. OSS acceptance of this header on `CopyObject` has not been verified.
+///
+/// This model deliberately excludes:
+///
+/// - server-side encryption: `CopyObject` never inherits it, and the existing
+///   [`CopyObject::server_side_encryption`] option must be set explicitly;
+/// - object ACL: `CopyObject` resets it unless [`CopyObject::object_acl`] is
+///   set explicitly;
+/// - tags: OSS defaults `x-oss-tagging-directive` to `Copy`, so tags copy
+///   independently of this metadata directive;
+/// - non-`x-oss-meta-*` custom headers: `HeadObject` can surface them as
+///   `x-oss-persistent-headers` or as individual response headers (the
+///   official example emits `myheader1: myvalue1`); `CopyObject` does not
+///   document a request-header form for them.
+///
+/// See the official CopyObject reference:
+/// <https://help.aliyun.com/zh/oss/developer-reference/copyobject>.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CopyObjectMetadata {
+    pub content_type: Option<String>,
+    pub content_language: Option<String>,
+    pub content_encoding: Option<String>,
+    pub content_disposition: Option<String>,
+    pub cache_control: Option<String>,
+    pub expires: Option<String>,
+    /// `x-oss-meta-*` values with the prefix removed. Names are lowercased
+    /// because HTTP header names are case-insensitive.
+    pub metadata: BTreeMap<String, String>,
+}
+
+/// Standard HTTP metadata headers that the SDK sends for a
+/// `REPLACE` copy.
+///
+/// This is the complete allowlist. Other `HeadObject` headers (ETag, request
+/// id, storage class, restore state, ...) are observations, not replayed
+/// object metadata.
+const COPY_METADATA_HEADERS: [&str; 6] = [
+    "content-type",
+    "content-language",
+    "content-encoding",
+    "content-disposition",
+    "cache-control",
+    "expires",
+];
+
+/// Response headers documented or expected on a `HeadObject` reply.
+///
+/// This is a strict fail-closed allowlist: any other response header could be
+/// custom persistent metadata returned individually (the official example at
+/// <https://developer.aliyun.com/article/499171> emits `myheader1: myvalue1`),
+/// so the replay snapshot becomes `None` rather than echoing an unknown header.
+/// The `x-oss-meta-*` prefix is handled separately.
+const KNOWN_HEAD_RESPONSE_HEADERS: [&str; 47] = [
+    // Protocol / standard representation headers.
+    "age",
+    "cache-control",
+    "connection",
+    "content-disposition",
+    "content-encoding",
+    "content-language",
+    "content-length",
+    "content-md5",
+    "content-range",
+    "content-type",
+    "date",
+    "etag",
+    "expires",
+    "last-modified",
+    "server",
+    "transfer-encoding",
+    "vary",
+    "accept-ranges",
+    "keep-alive",
+    // Service observation headers documented for HeadObject.
+    "x-oss-ec",
+    "x-oss-expiration",
+    "x-oss-force-download",
+    "x-oss-hash-crc64ecma",
+    "x-oss-host-id",
+    "x-oss-id-2",
+    "x-oss-next-append-position",
+    "x-oss-object-type",
+    "x-oss-process-status",
+    "x-oss-request-charged",
+    "x-oss-request-id",
+    "x-oss-restore",
+    "x-oss-sealed-time",
+    "x-oss-server-side-data-encryption",
+    "x-oss-server-side-encryption",
+    "x-oss-server-side-encryption-key-id",
+    "x-oss-server-time",
+    "x-oss-storage-class",
+    "x-oss-tagging-count",
+    "x-oss-transition-time",
+    "x-oss-version-id",
+    "x-oss-versionid",
+    // CORS response headers documented for HeadObject.
+    "access-control-allow-age",
+    "access-control-allow-headers",
+    "access-control-allow-methods",
+    "access-control-allow-origin",
+    "access-control-expose-headers",
+    "access-control-max-age",
+];
+
+/// Read one allowlisted response header exactly once.
+///
+/// `Ok(None)` means the header was absent; `Err(())` means it is duplicated or
+/// its bytes cannot be reproduced exactly as an HTTP header value.
+fn copy_metadata_header(headers: &HeaderMap, name: &str) -> Result<Option<String>, ()> {
+    let mut values = headers.get_all(name).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    let text = std::str::from_utf8(value.as_bytes()).map_err(|_| ())?;
+    // The value must be sendable unchanged. `HeaderValue::from_str` rejects
+    // controls and non-visible bytes, so this is also the exactness check.
+    HeaderValue::from_str(text).map_err(|_| ())?;
+    Ok(Some(text.to_owned()))
+}
+
+/// Build the exact replayable metadata snapshot from a HEAD response.
+///
+/// Returns `None` when any writable metadata cannot be reproduced exactly:
+/// duplicate standard or `x-oss-meta-*` headers, an empty metadata name,
+/// non-UTF-8 or otherwise unsendable header bytes, the documented
+/// `x-oss-persistent-headers` custom-header bundle, or any response header
+/// outside the strict protocol/service allowlist. Custom persistent metadata
+/// can be returned individually rather than only in the bundle (the official
+/// example emits `myheader1: myvalue1`), so an unknown header is treated as
+/// unreplayable instead of being echoed. `None` must never be replaced by a
+/// lossy or partial metadata map.
+fn replayable_copy_metadata(headers: &HeaderMap) -> Option<CopyObjectMetadata> {
+    // Fail closed before reading any replayable value: an unknown response
+    // header may be custom persistent metadata. Never echo it.
+    for name in headers.keys() {
+        let name = name.as_str();
+        if name == "x-oss-persistent-headers"
+            || (!name.starts_with("x-oss-meta-") && !KNOWN_HEAD_RESPONSE_HEADERS.contains(&name))
+        {
+            return None;
+        }
+    }
+
+    let mut copy_metadata = CopyObjectMetadata::default();
+    for name in COPY_METADATA_HEADERS {
+        let value = copy_metadata_header(headers, name).ok()?;
+        match name {
+            "content-type" => copy_metadata.content_type = value,
+            "content-language" => copy_metadata.content_language = value,
+            "content-encoding" => copy_metadata.content_encoding = value,
+            "content-disposition" => copy_metadata.content_disposition = value,
+            "cache-control" => copy_metadata.cache_control = value,
+            "expires" => copy_metadata.expires = value,
+            _ => unreachable!("COPY_METADATA_HEADERS is a closed allowlist"),
+        }
+    }
+
+    for name in headers.keys() {
+        let Some(suffix) = name.as_str().strip_prefix("x-oss-meta-") else {
+            continue;
+        };
+        if suffix.is_empty() {
+            return None;
+        }
+        let mut values = headers.get_all(name).iter();
+        let Some(value) = values.next() else {
+            continue;
+        };
+        // Duplicate header names are ambiguous: sending one value would drop
+        // the other, so the observation is not exact.
+        if values.next().is_some() {
+            return None;
+        }
+        let text = std::str::from_utf8(value.as_bytes()).ok()?;
+        HeaderValue::from_str(text).ok()?;
+        copy_metadata
+            .metadata
+            .insert(suffix.to_owned(), text.to_owned());
+    }
+
+    Some(copy_metadata)
+}
+
 /// Response of a successful `PutObject`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PutObjectResponse {
@@ -776,6 +978,38 @@ fn content_type_header(request: &mut PreparedRequest<'_>, content_type: Option<&
     }
 }
 
+/// Add the standard writable metadata headers for a metadata REPLACE copy.
+///
+/// `content-type` is already in the OSS default signer set; every other header
+/// is listed as an additional signed header, matching the official OSS
+/// canonicalization (for example the PutObject/upload metadata examples).
+fn copy_metadata_standard_headers(request: &mut PreparedRequest<'_>, copy: &CopyObject<'_>) {
+    fn add(request: &mut PreparedRequest<'_>, name: &'static str, value: Option<&str>) {
+        if let Some(value) = value {
+            request.header(name, value);
+            request.additional_headers.push(name.to_owned());
+        }
+    }
+    add(request, "content-type", copy.content_type.as_deref());
+    add(
+        request,
+        "content-language",
+        copy.content_language.as_deref(),
+    );
+    add(
+        request,
+        "content-encoding",
+        copy.content_encoding.as_deref(),
+    );
+    add(
+        request,
+        "content-disposition",
+        copy.content_disposition.as_deref(),
+    );
+    add(request, "cache-control", copy.cache_control.as_deref());
+    add(request, "expires", copy.expires.as_deref());
+}
+
 impl Client {
     /// Upload an object with a known-length body.
     ///
@@ -843,7 +1077,16 @@ impl Client {
             source_etag_match: None,
             metadata: BTreeMap::new(),
             replace_metadata: false,
+            legacy_metadata_requested: false,
+            preserve_metadata_requested: false,
+            content_type: None,
+            content_language: None,
+            content_encoding: None,
+            content_disposition: None,
+            cache_control: None,
+            expires: None,
             storage_class: None,
+            object_acl: None,
             forbid_overwrite: false,
             server_side_encryption: None,
         }
@@ -1196,47 +1439,84 @@ pub struct HeadObject<'a> {
 }
 
 impl<'a> HeadObject<'a> {
-    /// Send the request. The SDK never retries.
-    pub async fn send(self) -> Result<HeadObjectResponse, Error> {
+    fn prepared(&self) -> Result<PreparedRequest<'a>, Error> {
         validate_bucket(Operation::HeadObject, self.bucket)?;
         validate_key(Operation::HeadObject, self.key)?;
-        let request = PreparedRequest::new(
+        Ok(PreparedRequest::new(
             Operation::HeadObject,
             Method::HEAD,
             self.bucket,
             Some(self.key),
-        );
+        ))
+    }
+
+    /// Send the request and return the ordinary response. The SDK never retries.
+    ///
+    /// The public shape of [`HeadObjectResponse`] contains only the documented
+    /// observation fields. Use [`Self::send_with_copy_metadata`] when exact
+    /// writable metadata replay is needed.
+    pub async fn send(self) -> Result<HeadObjectResponse, Error> {
+        let request = self.prepared()?;
         let success = self.client.execute(request).await?;
-        let headers = &success.headers;
-        Ok(HeadObjectResponse {
-            content_length: header_string(headers, "content-length")
-                .as_deref()
-                .and_then(parse_u64),
-            content_type: header_string(headers, "content-type"),
-            etag: parse_etag(header_string(headers, "etag").as_deref()),
-            last_modified: header_string(headers, "last-modified"),
-            storage_class: header_string(headers, "x-oss-storage-class")
-                .as_deref()
-                .map(StorageClass::parse),
-            content_md5: header_string(headers, "content-md5"),
-            metadata: collect_metadata(headers),
-            crc64: header_string(headers, "x-oss-hash-crc64ecma")
-                .as_deref()
-                .and_then(parse_u64),
-            object_type: header_string(headers, "x-oss-object-type"),
-            version_id: header_string(headers, "x-oss-version-id"),
-            server_side_encryption: parse_encryption(headers),
-            server_side_data_encryption: header_string(
-                headers,
-                "x-oss-server-side-data-encryption",
-            ),
-            restore: header_string(headers, "x-oss-restore"),
-            restore_info: header_string(headers, "x-oss-restore")
-                .as_deref()
-                .map(parse_restore_info),
-            transition_time: header_string(headers, "x-oss-transition-time"),
-            diagnostics: success.diagnostics,
-        })
+        Ok(head_object_response(&success.headers, success.diagnostics))
+    }
+
+    /// Send the same HEAD request and also return an exact metadata snapshot.
+    ///
+    /// The optional second value is `Some` only when the standard metadata
+    /// headers (`Content-Type`, `Content-Language`, `Content-Encoding`,
+    /// `Content-Disposition`, `Cache-Control`, `Expires`) and `x-oss-meta-*`
+    /// headers can be sent unchanged by the SDK with
+    /// [`CopyObject::preserve_metadata`]. It is `None` for duplicate headers,
+    /// non-UTF-8 or otherwise unrepresentable values, an empty metadata name,
+    /// `x-oss-persistent-headers`, or any unknown response header that could be
+    /// individual custom persistent metadata.
+    ///
+    /// The snapshot excludes encryption, ACL, and tags; see
+    /// [`CopyObjectMetadata`]. This is the same single HEAD request as
+    /// [`Self::send`], not a new OSS operation.
+    pub async fn send_with_copy_metadata(
+        self,
+    ) -> Result<(HeadObjectResponse, Option<CopyObjectMetadata>), Error> {
+        let request = self.prepared()?;
+        let success = self.client.execute(request).await?;
+        let copy_metadata = replayable_copy_metadata(&success.headers);
+        let response = head_object_response(&success.headers, success.diagnostics);
+        Ok((response, copy_metadata))
+    }
+}
+
+/// Parse the documented observation fields from a HEAD success.
+///
+/// Shared by [`HeadObject::send`] and [`HeadObject::send_with_copy_metadata`]
+/// so both use the same response processing and differ only in whether the
+/// exact replay snapshot is returned.
+fn head_object_response(headers: &HeaderMap, diagnostics: Diagnostics) -> HeadObjectResponse {
+    HeadObjectResponse {
+        content_length: header_string(headers, "content-length")
+            .as_deref()
+            .and_then(parse_u64),
+        content_type: header_string(headers, "content-type"),
+        etag: parse_etag(header_string(headers, "etag").as_deref()),
+        last_modified: header_string(headers, "last-modified"),
+        storage_class: header_string(headers, "x-oss-storage-class")
+            .as_deref()
+            .map(StorageClass::parse),
+        content_md5: header_string(headers, "content-md5"),
+        metadata: collect_metadata(headers),
+        crc64: header_string(headers, "x-oss-hash-crc64ecma")
+            .as_deref()
+            .and_then(parse_u64),
+        object_type: header_string(headers, "x-oss-object-type"),
+        version_id: header_string(headers, "x-oss-version-id"),
+        server_side_encryption: parse_encryption(headers),
+        server_side_data_encryption: header_string(headers, "x-oss-server-side-data-encryption"),
+        restore: header_string(headers, "x-oss-restore"),
+        restore_info: header_string(headers, "x-oss-restore")
+            .as_deref()
+            .map(parse_restore_info),
+        transition_time: header_string(headers, "x-oss-transition-time"),
+        diagnostics,
     }
 }
 
@@ -1295,7 +1575,17 @@ pub struct CopyObject<'a> {
     source_etag_match: Option<ETag>,
     metadata: BTreeMap<String, String>,
     replace_metadata: bool,
+    // Track setter calls, including metadata(empty), which sends no directive.
+    legacy_metadata_requested: bool,
+    preserve_metadata_requested: bool,
+    content_type: Option<String>,
+    content_language: Option<String>,
+    content_encoding: Option<String>,
+    content_disposition: Option<String>,
+    cache_control: Option<String>,
+    expires: Option<String>,
     storage_class: Option<StorageClass>,
+    object_acl: Option<ObjectAcl>,
     forbid_overwrite: bool,
     server_side_encryption: Option<ServerSideEncryption>,
 }
@@ -1317,6 +1607,7 @@ impl<'a> CopyObject<'a> {
     pub fn metadata(mut self, metadata: BTreeMap<String, String>) -> Self {
         self.metadata = metadata;
         self.replace_metadata = !self.metadata.is_empty();
+        self.legacy_metadata_requested = true;
         self
     }
 
@@ -1328,12 +1619,54 @@ impl<'a> CopyObject<'a> {
     pub fn replace_metadata(mut self, metadata: BTreeMap<String, String>) -> Self {
         self.metadata = metadata;
         self.replace_metadata = true;
+        self.legacy_metadata_requested = true;
+        self
+    }
+
+    /// Replace the destination metadata with an exact HEAD observation.
+    ///
+    /// This is opt-in and sends the signed `x-oss-metadata-directive: REPLACE`
+    /// header plus the exact raw standard metadata headers and `x-oss-meta-*`
+    /// values carried by [`CopyObjectMetadata`]. OSS documents that a same-key
+    /// copy whose bucket has never enabled versioning ignores source metadata
+    /// regardless of the directive and uses the metadata in the request, so
+    /// replaying a [`HeadObject::send_with_copy_metadata`] snapshot is how the
+    /// observed metadata is kept.
+    ///
+    /// Do not combine this with [`Self::metadata`] or [`Self::replace_metadata`].
+    /// [`Self::send`] rejects mixed setters in either order before any request.
+    ///
+    /// Metadata is the only thing this method preserves. Server-side
+    /// encryption is never inherited and must be set with
+    /// [`Self::server_side_encryption`]; the object ACL is reset to the bucket
+    /// default unless [`Self::object_acl`] is set; tags copy independently
+    /// because OSS defaults `x-oss-tagging-directive` to `Copy`.
+    pub fn preserve_metadata(mut self, metadata: CopyObjectMetadata) -> Self {
+        self.content_type = metadata.content_type;
+        self.content_language = metadata.content_language;
+        self.content_encoding = metadata.content_encoding;
+        self.content_disposition = metadata.content_disposition;
+        self.cache_control = metadata.cache_control;
+        self.expires = metadata.expires;
+        self.metadata = metadata.metadata;
+        self.replace_metadata = true;
+        self.preserve_metadata_requested = true;
         self
     }
 
     /// Set the destination storage class, e.g. for a transition copy.
     pub fn storage_class(mut self, storage_class: StorageClass) -> Self {
         self.storage_class = Some(storage_class);
+        self
+    }
+
+    /// Set the signed `x-oss-object-acl` header for the destination.
+    ///
+    /// A same-key copy resets an object to the bucket-default ACL unless this
+    /// is set. [`ObjectAcl::Unknown`] is rejected before any request because
+    /// this SDK never sends an unmodeled or fallback ACL value.
+    pub fn object_acl(mut self, acl: ObjectAcl) -> Self {
+        self.object_acl = Some(acl);
         self
     }
 
@@ -1357,6 +1690,40 @@ impl<'a> CopyObject<'a> {
         validate_key(Operation::CopyObject, self.key)?;
         validate_bucket(Operation::CopyObject, self.source_bucket)?;
         validate_key(Operation::CopyObject, self.source_key)?;
+        if matches!(self.object_acl, Some(ObjectAcl::Unknown)) {
+            return Err(Error::invalid(
+                Some(Operation::CopyObject),
+                "object ACL must be one of the documented writable values",
+            ));
+        }
+        if self.preserve_metadata_requested {
+            if self.legacy_metadata_requested {
+                return Err(Error::invalid(
+                    Some(Operation::CopyObject),
+                    "preserve_metadata cannot be combined with metadata or replace_metadata",
+                ));
+            }
+            // Replay-only validation. The legacy `metadata`/`replace_metadata`
+            // path keeps its original behavior; this only refuses a snapshot
+            // that cannot be sent exactly.
+            let mut seen = BTreeSet::new();
+            for name in self.metadata.keys() {
+                if name.is_empty()
+                    || HeaderName::from_bytes(format!("x-oss-meta-{name}").as_bytes()).is_err()
+                {
+                    return Err(Error::invalid(
+                        Some(Operation::CopyObject),
+                        "user metadata names must form a valid x-oss-meta-* header name",
+                    ));
+                }
+                if !seen.insert(name.to_ascii_lowercase()) {
+                    return Err(Error::invalid(
+                        Some(Operation::CopyObject),
+                        "user metadata names must be unique ignoring case",
+                    ));
+                }
+            }
+        }
         let mut request = PreparedRequest::new(
             Operation::CopyObject,
             Method::PUT,
@@ -1376,9 +1743,13 @@ impl<'a> CopyObject<'a> {
         }
         if self.replace_metadata {
             request.header("x-oss-metadata-directive", "REPLACE");
+            copy_metadata_standard_headers(&mut request, &self);
         }
         user_metadata_headers(&mut request, &self.metadata);
         storage_class_header(&mut request, self.storage_class);
+        if let Some(acl) = self.object_acl {
+            request.header("x-oss-object-acl", acl.as_str());
+        }
         encryption_header(&mut request, self.server_side_encryption.as_ref());
         forbid_overwrite_header(&mut request, self.forbid_overwrite);
         let success = self.client.execute(request).await?;
@@ -3053,5 +3424,110 @@ mod tests {
                 other => panic!("expected a decode error for {malformed:?}, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn copy_metadata_snapshot_is_exact_and_never_partial() {
+        let mut headers = HeaderMap::new();
+        let sha256 = "a".repeat(64);
+        for (name, value) in [
+            ("content-type", "text/plain; charset=utf-8"),
+            ("content-language", "zh-CN"),
+            ("content-encoding", "gzip"),
+            ("content-disposition", "attachment; filename=\"report.txt\""),
+            ("cache-control", "max-age=3600, public"),
+            ("expires", "Wed, 21 Oct 2037 07:28:00 GMT"),
+            ("x-oss-meta-sha256", sha256.as_str()),
+            ("x-oss-meta-Attempt-Token", "token-1"),
+        ] {
+            headers.append(
+                name.parse::<reqwest::header::HeaderName>().unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        let metadata = replayable_copy_metadata(&headers).unwrap();
+        assert_eq!(
+            metadata.content_type.as_deref(),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(metadata.content_language.as_deref(), Some("zh-CN"));
+        assert_eq!(metadata.content_encoding.as_deref(), Some("gzip"));
+        assert_eq!(
+            metadata.content_disposition.as_deref(),
+            Some("attachment; filename=\"report.txt\"")
+        );
+        assert_eq!(
+            metadata.cache_control.as_deref(),
+            Some("max-age=3600, public")
+        );
+        assert_eq!(
+            metadata.expires.as_deref(),
+            Some("Wed, 21 Oct 2037 07:28:00 GMT")
+        );
+        assert_eq!(
+            metadata.metadata.get("sha256").map(String::as_str),
+            Some(sha256.as_str())
+        );
+        assert_eq!(
+            metadata.metadata.get("attempt-token").map(String::as_str),
+            Some("token-1")
+        );
+
+        // Exact equality is available for before/after HEAD comparisons.
+        assert_eq!(metadata, metadata.clone());
+    }
+
+    #[test]
+    fn copy_metadata_rejects_ambiguous_or_unrepresentable_head_observations() {
+        let base = |headers: &mut HeaderMap| {
+            headers.append("content-type", HeaderValue::from_str("text/plain").unwrap());
+        };
+
+        // x-oss-persistent-headers carries custom headers that CopyObject has
+        // no documented request-header form for.
+        let mut headers = HeaderMap::new();
+        base(&mut headers);
+        headers.append(
+            "x-oss-persistent-headers",
+            HeaderValue::from_str("key1:dmFsdWU=").unwrap(),
+        );
+        assert_eq!(replayable_copy_metadata(&headers), None);
+
+        // Custom persistent metadata can also be returned as an individual
+        // header with no bundle (developer.aliyun.com/article/499171).
+        let mut headers = HeaderMap::new();
+        base(&mut headers);
+        headers.append("myheader1", HeaderValue::from_str("myvalue1").unwrap());
+        assert_eq!(replayable_copy_metadata(&headers), None);
+
+        // Duplicate user-metadata names are ambiguous; one value cannot be
+        // replayed without dropping the other.
+        let mut headers = HeaderMap::new();
+        base(&mut headers);
+        headers.append("x-oss-meta-tag", HeaderValue::from_str("one").unwrap());
+        headers.append("x-oss-meta-tag", HeaderValue::from_str("two").unwrap());
+        assert_eq!(replayable_copy_metadata(&headers), None);
+
+        // Duplicate standard metadata headers are equally ambiguous.
+        let mut headers = HeaderMap::new();
+        headers.append("cache-control", HeaderValue::from_str("no-cache").unwrap());
+        headers.append("cache-control", HeaderValue::from_str("max-age=1").unwrap());
+        assert_eq!(replayable_copy_metadata(&headers), None);
+
+        // An empty x-oss-meta- suffix is not a user metadata name.
+        let mut headers = HeaderMap::new();
+        base(&mut headers);
+        headers.append("x-oss-meta-", HeaderValue::from_str("value").unwrap());
+        assert_eq!(replayable_copy_metadata(&headers), None);
+
+        // Invalid UTF-8 header bytes cannot be represented losslessly as a
+        // String, so they are not advertised as replayable.
+        let mut headers = HeaderMap::new();
+        base(&mut headers);
+        headers.append(
+            "x-oss-meta-bad",
+            HeaderValue::from_bytes(&[0xc3, 0x28]).unwrap(),
+        );
+        assert_eq!(replayable_copy_metadata(&headers), None);
     }
 }

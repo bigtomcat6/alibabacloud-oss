@@ -43,9 +43,9 @@ pub use error::{
 };
 pub use ops::{
     AbortMultipartUpload, AbortMultipartUploadResponse, BucketSummary, CompleteMultipartUpload,
-    CompleteMultipartUploadResponse, CompletedPart, CopyObject, CopyObjectResponse,
-    DeleteMultipleObjects, DeleteMultipleObjectsResponse, DeleteObject, DeleteObjectError,
-    DeleteObjectResponse, GetBucketVersioningResponse, GetObject, GetObjectAcl,
+    CompleteMultipartUploadResponse, CompletedPart, CopyObject, CopyObjectMetadata,
+    CopyObjectResponse, DeleteMultipleObjects, DeleteMultipleObjectsResponse, DeleteObject,
+    DeleteObjectError, DeleteObjectResponse, GetBucketVersioningResponse, GetObject, GetObjectAcl,
     GetObjectAclResponse, GetObjectResponse, HeadObject, HeadObjectResponse,
     InitiateMultipartUpload, InitiateMultipartUploadResponse, ListBuckets, ListBucketsResponse,
     ListMultipartUploads, ListMultipartUploadsResponse, ListObjectsV2, ListObjectsV2Response,

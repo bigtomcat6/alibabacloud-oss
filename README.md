@@ -19,8 +19,8 @@ semantics over breadth.
 | Operation | Method / path | Notes |
 |---|---|---|
 | `PutObject` | `PUT /{key}` | bytes or known-length stream |
-| `HeadObject` | `HEAD /{key}` | metadata, restore state, no body |
-| `CopyObject` | `PUT /{key}` + `x-oss-copy-source` | same or cross bucket |
+| `HeadObject` | `HEAD /{key}` | metadata, opt-in exact replay via `send_with_copy_metadata()`, restore state, no body |
+| `CopyObject` | `PUT /{key}` + `x-oss-copy-source` | same or cross bucket; opt-in exact metadata replay; typed `x-oss-object-acl` |
 | `InitiateMultipartUpload` | `POST /{key}?uploads` | returns upload id |
 | `UploadPart` | `PUT /{key}?partNumber&uploadId` | bytes or known-length stream |
 | `ListParts` | `GET /{key}?uploadId` | marker pagination |
@@ -144,6 +144,22 @@ writer can have changed the object, or the observed version may predate or
 postdate the ambiguous request. Treat HEAD as evidence, not as proof of which
 mutation applied.
 
+`HeadObject::send_with_copy_metadata()` performs the same single HEAD request
+as `send()` and returns `(HeadObjectResponse, Option<CopyObjectMetadata>)`. The
+`HeadObjectResponse` keeps its original public shape; the optional second value
+is an exact snapshot of the writable metadata seen by that HEAD: raw
+`Content-Type`, `Content-Language`, `Content-Encoding`, `Content-Disposition`,
+`Cache-Control`, `Expires` and `x-oss-meta-*` values. It returns `None` instead
+of a lossy or partial map when the observation cannot be replayed exactly:
+duplicate headers, non-UTF-8 or otherwise unsendable values, an empty metadata
+name, `x-oss-persistent-headers`, or **any response header outside the strict
+protocol/service allowlist**. Custom persistent metadata can be returned
+individually rather than only in the bundle (the official Ali OSS example at
+<https://developer.aliyun.com/article/499171> emits `myheader1: myvalue1`), so an
+unknown header fails closed and is never echoed. No HEAD observation field is
+copied automatically. The snapshot derives `PartialEq`/`Eq`, so a before/after
+HEAD comparison can use it directly.
+
 A related OSS hazard is handled explicitly: OSS can return **HTTP 200 with an
 `<Error>` body** (documented for `CompleteMultipartUpload`, seen elsewhere). The
 SDK parses every success body for an error document first, and reports it as a
@@ -210,12 +226,51 @@ part list (ETags as returned by `UploadPart`); the SDK validates this before
 sending.
 
 `CopyObject` can require a source ETag (`x-oss-copy-source-if-match`) and can
-set destination metadata and storage class explicitly. That condition protects
-the **source** only. It is not compare-and-swap on the destination; a concurrent
-writer can still win. Metadata is only sent when you set it, because a same-key
-copy ignores source metadata and takes request metadata - use `metadata(...)` or
-`replace_metadata(...)` to be explicit. Encryption is never inherited; set it
-explicitly with the typed `ServerSideEncryption`.
+set destination metadata, storage class, and object ACL explicitly. That
+condition protects the **source** only. It is not compare-and-swap on the
+destination; a concurrent writer can still win. Metadata is only sent when you
+set it, because a same-key copy ignores source metadata and takes request
+metadata - use `metadata(...)` or `replace_metadata(...)` to be explicit.
+
+`preserve_metadata(...)` is the opt-in exact path: it sends
+`x-oss-metadata-directive: REPLACE` plus the raw standard writable headers and
+`x-oss-meta-*` values from a `HeadObject::send_with_copy_metadata()` snapshot.
+It adds no other HEAD field. Replay-only input validation rejects an empty or
+case-duplicate user-metadata name before the request, without changing the
+legacy `metadata(...)`/`replace_metadata(...)` path. `object_acl(ObjectAcl)`
+sends the typed `x-oss-object-acl` value; `ObjectAcl::Unknown` is rejected
+locally before any request, never sent as a weaker fallback.
+
+Official CopyObject reference facts this contract follows:
+
+- A same-key copy on a bucket that has never enabled versioning ignores source
+  metadata **regardless of `x-oss-metadata-directive`** and uses the metadata
+  in the request; REPLACE plus the observed values is therefore explicit, not
+  a claim that OSS would copy them otherwise.
+- `x-oss-tagging-directive` defaults to `Copy`, so tags are copied
+  independently of the metadata directive; this SDK models no tag option.
+- `x-oss-server-side-encryption` is never inherited: omitting it leaves the
+  destination object unencrypted, regardless of the source. Set it explicitly
+  with the existing `ServerSideEncryption` option; a KMS key id is required
+  when the source uses KMS.
+- `x-oss-object-acl` documents `default`, `private`, `public-read`, and
+  `public-read-write`; a same-key copy resets the object to the bucket default
+  unless the caller sets it.
+
+Evidence caveat: the loopback tests prove only what the SDK sends and signs.
+`Content-Language` is in the official standard-metadata list, but the REST
+`CopyObject`/`HeadObject` request/response tables do not list it separately, so
+its acceptance by CopyObject is not independently verified here.
+
+Evidence:
+<https://help.aliyun.com/zh/oss/developer-reference/copyobject>,
+<https://www.alibabacloud.com/help/en/oss/developer-reference/headobject>,
+<https://www.alibabacloud.com/help/en/oss/user-guide/manage-object-metadata-10>,
+the official Go SDK V2 `CopyObjectRequest` metadata fields
+(`Cache-Control`, `Content-Disposition`, `Content-Encoding`, `Content-Type`,
+`Expires`, `x-oss-meta-*`, `x-oss-metadata-directive`, `x-oss-object-acl`), and
+the official standard-metadata list that also includes `Content-Language`, and
+the custom-header example at <https://developer.aliyun.com/article/499171>.
 
 ### Browser operations: listings, streamed reads, deletes, restore
 
@@ -347,6 +402,13 @@ Tests are hermetic:
   values as distinct variants, unknown `Grant` retention, non-200 2xx decode
   errors that keep the received status, malformed-document and outer text/CDATA
   decode errors, and `RequestId`/`EC` retention on `AccessDenied`.
+- Copy metadata replay adds a HEAD-to-COPY round trip for all six writable
+  standard headers plus `x-oss-meta-*`, an independent signature check that
+  binds the standard additional headers and `x-oss-object-acl`, `None` for
+  `x-oss-persistent-headers` and for a single custom response header with no
+  bundle, an unchanged plain-copy default, replay-scoped empty/case-duplicate
+  name rejection, and local rejection of `ObjectAcl::Unknown` before any
+  request.
 
 No real credentials, no real OSS endpoint, and no billable request are used.
 

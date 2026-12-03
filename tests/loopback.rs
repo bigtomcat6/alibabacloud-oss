@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use oss_native_sdk::{
-    Client, CompletedPart, Credentials, Error, ObjectAcl, RestoreOutcome, RestoreState,
-    StorageClass, VersioningStatus,
+    Client, CompletedPart, CopyObjectMetadata, Credentials, Error, HeadObjectResponse, ObjectAcl,
+    RestoreOutcome, RestoreState, StorageClass, VersioningStatus,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -3572,4 +3572,559 @@ async fn get_object_acl_service_error_keeps_request_id_and_ec() {
     assert_eq!(service.request_id.as_deref(), Some("acl-request-7"));
     assert_eq!(service.ec.as_deref(), Some("0003-00000905"));
     assert!(!error.is_ambiguous_mutation());
+}
+
+#[tokio::test]
+async fn head_copy_metadata_round_trips_to_signed_copy_replace() {
+    let source_etag = "\"SOURCE-ETAG\"";
+    let copy_body = r#"<CopyObjectResult><ETag>"COPIED"</ETag><LastModified>2018-12-28T09:41:56.000Z</LastModified></CopyObjectResult>"#;
+    let server = mock(vec![
+        response(
+            "200 OK",
+            &[
+                ("etag", source_etag),
+                ("content-type", "text/plain; charset=utf-8"),
+                ("content-language", "zh-CN"),
+                ("content-encoding", "gzip"),
+                ("content-disposition", "attachment; filename=\"report.txt\""),
+                ("cache-control", "max-age=3600, public"),
+                ("expires", "Wed, 21 Oct 2037 07:28:00 GMT"),
+                ("x-oss-meta-sha256", &"a".repeat(64)),
+                ("x-oss-meta-Attempt-Token", "token-1"),
+                ("x-oss-storage-class", "Standard"),
+                ("x-oss-request-id", "head-replay"),
+            ],
+            "",
+        ),
+        ok(&[("x-oss-request-id", "copy-replay")], copy_body),
+    ])
+    .await;
+
+    let (head, metadata) = server
+        .client
+        .head_object("bucket-ok", "cold/object.bin")
+        .send_with_copy_metadata()
+        .await
+        .unwrap();
+    assert_eq!(
+        head.content_type.as_deref(),
+        Some("text/plain; charset=utf-8")
+    );
+    let metadata = metadata.unwrap();
+    assert_eq!(
+        metadata.content_type.as_deref(),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(metadata.content_language.as_deref(), Some("zh-CN"));
+    assert_eq!(metadata.content_encoding.as_deref(), Some("gzip"));
+    assert_eq!(
+        metadata.content_disposition.as_deref(),
+        Some("attachment; filename=\"report.txt\"")
+    );
+    assert_eq!(
+        metadata.cache_control.as_deref(),
+        Some("max-age=3600, public")
+    );
+    assert_eq!(
+        metadata.expires.as_deref(),
+        Some("Wed, 21 Oct 2037 07:28:00 GMT")
+    );
+    assert_eq!(
+        metadata.metadata.get("sha256").map(String::as_str),
+        Some("a".repeat(64).as_str())
+    );
+    assert_eq!(
+        metadata.metadata.get("attempt-token").map(String::as_str),
+        Some("token-1")
+    );
+
+    server
+        .client
+        .copy_object(
+            "bucket-ok",
+            "cold/object.bin",
+            "bucket-ok",
+            "cold/object.bin",
+        )
+        .source_etag_match(oss_native_sdk::ETag::new(source_etag))
+        .preserve_metadata(metadata)
+        .object_acl(ObjectAcl::Private)
+        .send()
+        .await
+        .unwrap();
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let request = &requests[1];
+    assert_eq!(request.method(), "PUT");
+    assert_eq!(request.path(), "/bucket-ok/cold/object.bin");
+    assert!(request.body.is_empty());
+    assert_eq!(request.header("content-length"), Some("0"));
+    assert_eq!(
+        request.header("x-oss-copy-source"),
+        Some("/bucket-ok/cold/object.bin")
+    );
+    assert_eq!(
+        request.header("x-oss-copy-source-if-match"),
+        Some(source_etag)
+    );
+    assert_eq!(request.header("x-oss-metadata-directive"), Some("REPLACE"));
+    // The typed ACL is sent explicitly; the default same-key reset is avoided.
+    assert_eq!(request.header("x-oss-object-acl"), Some("private"));
+    // Exact writable metadata headers are replayed.
+    assert_eq!(
+        request.header("content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(request.header("content-language"), Some("zh-CN"));
+    assert_eq!(request.header("content-encoding"), Some("gzip"));
+    assert_eq!(
+        request.header("content-disposition"),
+        Some("attachment; filename=\"report.txt\"")
+    );
+    assert_eq!(
+        request.header("cache-control"),
+        Some("max-age=3600, public")
+    );
+    assert_eq!(
+        request.header("expires"),
+        Some("Wed, 21 Oct 2037 07:28:00 GMT")
+    );
+    assert_eq!(
+        request.header("x-oss-meta-sha256"),
+        Some("a".repeat(64).as_str())
+    );
+    assert_eq!(request.header("x-oss-meta-attempt-token"), Some("token-1"));
+    // Observation-only or unrepresentable material is never replayed.
+    assert!(request.header("x-oss-persistent-headers").is_none());
+    assert!(request.header("x-oss-storage-class").is_none());
+    assert!(request.header("x-oss-request-id").is_none());
+    assert!(request.header("etag").is_none());
+    assert!(!request
+        .header("authorization")
+        .unwrap_or_default()
+        .contains("head-replay"));
+
+    // CopyObject is a no-body mutation: content-length is signed as an
+    // additional header, and every standard metadata header that is not in the
+    // OSS default set is bound by the signature too.
+    let signed = sign_with(
+        request,
+        "PUT",
+        "/bucket-ok/cold/object.bin",
+        &[
+            "cache-control",
+            "content-disposition",
+            "content-encoding",
+            "content-language",
+            "content-length",
+            "expires",
+        ],
+    );
+    assert_eq!(signed.authorization, request.authorization());
+    assert!(signed
+        .authorization
+        .contains("AdditionalHeaders=cache-control;content-disposition;content-encoding;content-language;content-length;expires"));
+    assert!(signed
+        .canonical_request
+        .contains("x-oss-object-acl:private\n"));
+    assert!(signed
+        .canonical_request
+        .contains("x-oss-metadata-directive:REPLACE\n"));
+}
+
+#[tokio::test]
+async fn head_unrepresentable_copy_metadata_is_none_and_plain_copy_is_unchanged() {
+    // `x-oss-persistent-headers` carries custom headers that CopyObject has no
+    // request-header form for; the snapshot must be None rather than partial.
+    let server = mock(vec![
+        response(
+            "200 OK",
+            &[
+                ("content-type", "text/plain"),
+                ("x-oss-persistent-headers", "custom:dmFsdWU="),
+            ],
+            "",
+        ),
+        ok(
+            &[],
+            r#"<CopyObjectResult><ETag>"E"</ETag><LastModified>2018-12-28T09:41:56.000Z</LastModified></CopyObjectResult>"#,
+        ),
+    ])
+    .await;
+
+    let (_head, metadata) = server
+        .client
+        .head_object("bucket-ok", "k")
+        .send_with_copy_metadata()
+        .await
+        .unwrap();
+    assert!(metadata.is_none());
+
+    // A copy that does not opt in keeps the previous behavior: no metadata
+    // directive, no standard metadata headers, no ACL header.
+    server
+        .client
+        .copy_object("bucket-ok", "k", "bucket-ok", "k")
+        .send()
+        .await
+        .unwrap();
+
+    let requests = server.requests.lock().unwrap();
+    let request = &requests[1];
+    assert!(request.header("x-oss-metadata-directive").is_none());
+    assert!(request.header("x-oss-object-acl").is_none());
+    assert!(request.header("content-type").is_none());
+    assert!(request.header("content-language").is_none());
+    assert!(request.header("cache-control").is_none());
+    assert!(request.header("expires").is_none());
+    assert!(request.header("x-oss-meta-custom").is_none());
+}
+
+#[tokio::test]
+async fn copy_object_unknown_acl_is_rejected_before_the_request() {
+    let server = mock(vec![]).await;
+    let error = server
+        .client
+        .copy_object("bucket-ok", "dst", "bucket-ok", "src")
+        .object_acl(ObjectAcl::Unknown)
+        .send()
+        .await
+        .unwrap_err();
+    let invalid = error.invalid_input().expect("local rejection");
+    assert_eq!(
+        invalid.operation,
+        Some(oss_native_sdk::Operation::CopyObject)
+    );
+    assert!(server.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn copy_metadata_replay_never_copies_head_diagnostic_headers() {
+    let copy_body = r#"<CopyObjectResult><ETag>"E"</ETag><LastModified>2018-12-28T09:41:56.000Z</LastModified></CopyObjectResult>"#;
+    let server = mock(vec![
+        response(
+            "200 OK",
+            &[
+                ("content-type", "text/plain"),
+                ("x-oss-meta-sha256", "abc"),
+                ("x-oss-request-id", "head-source"),
+                ("x-oss-storage-class", "Standard"),
+                ("x-oss-server-time", "42"),
+                ("etag", "\"SOURCE-ETAG\""),
+                ("last-modified", "Fri, 24 Feb 2012 06:07:48 GMT"),
+            ],
+            "",
+        ),
+        ok(&[], copy_body),
+    ])
+    .await;
+
+    let (_head, metadata) = server
+        .client
+        .head_object("bucket-ok", "k")
+        .send_with_copy_metadata()
+        .await
+        .unwrap();
+    let metadata = metadata.unwrap();
+    assert_eq!(metadata.content_type.as_deref(), Some("text/plain"));
+    assert_eq!(
+        metadata.metadata.get("sha256").map(String::as_str),
+        Some("abc")
+    );
+
+    server
+        .client
+        .copy_object("bucket-ok", "k", "bucket-ok", "k")
+        .preserve_metadata(metadata)
+        .send()
+        .await
+        .unwrap();
+
+    let requests = server.requests.lock().unwrap();
+    let request = &requests[1];
+    // The copy signs with its own credentials. Observation-only headers are
+    // never replayed, and no source observation value leaks into the request.
+    let copy_authorization = request.authorization();
+    assert!(copy_authorization.starts_with("OSS4-HMAC-SHA256 Credential=test-access-key-id/"));
+    for source_value in [
+        "head-source",
+        "SOURCE-ETAG",
+        "Fri, 24 Feb 2012 06:07:48 GMT",
+    ] {
+        assert!(
+            !copy_authorization.contains(source_value),
+            "source value {source_value:?} leaked into Authorization"
+        );
+    }
+    for name in [
+        "x-oss-request-id",
+        "x-oss-storage-class",
+        "x-oss-server-time",
+        "etag",
+        "last-modified",
+    ] {
+        assert!(request.header(name).is_none(), "unexpected {name}");
+    }
+    assert!(request.header("x-oss-meta-sha256").is_some());
+}
+
+#[tokio::test]
+async fn copy_object_rejects_unrepresentable_metadata_before_the_request() {
+    let server = mock(vec![]).await;
+    let metadata = CopyObjectMetadata {
+        // An empty user-metadata name cannot form `x-oss-meta-*`.
+        metadata: BTreeMap::from([(String::new(), "value".into())]),
+        ..CopyObjectMetadata::default()
+    };
+    let error = server
+        .client
+        .copy_object("bucket-ok", "dst", "bucket-ok", "src")
+        .preserve_metadata(metadata)
+        .send()
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.invalid_input().expect("local rejection").operation,
+        Some(oss_native_sdk::Operation::CopyObject)
+    );
+    assert!(server.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn copy_object_object_acl_sends_each_documented_value_exactly() {
+    let copy_body = r#"<CopyObjectResult><ETag>"E"</ETag><LastModified>2018-12-28T09:41:56.000Z</LastModified></CopyObjectResult>"#;
+    let server = mock(vec![
+        ok(&[], copy_body),
+        ok(&[], copy_body),
+        ok(&[], copy_body),
+        ok(&[], copy_body),
+    ])
+    .await;
+
+    for acl in [
+        ObjectAcl::Default,
+        ObjectAcl::Private,
+        ObjectAcl::PublicRead,
+        ObjectAcl::PublicReadWrite,
+    ] {
+        server
+            .client
+            .copy_object("bucket-ok", "dst", "bucket-ok", "src")
+            .object_acl(acl)
+            .send()
+            .await
+            .unwrap();
+    }
+
+    let requests = server.requests.lock().unwrap();
+    for (request, expected) in
+        requests
+            .iter()
+            .zip(["default", "private", "public-read", "public-read-write"])
+    {
+        assert_eq!(request.header("x-oss-object-acl"), Some(expected));
+        // x-oss-* headers are always bound by the V4 signature.
+        let signed = sign_with(request, "PUT", "/bucket-ok/dst", &["content-length"]);
+        assert_eq!(signed.authorization, request.authorization());
+        assert!(signed
+            .canonical_request
+            .contains(&format!("x-oss-object-acl:{expected}\n")));
+    }
+}
+
+#[tokio::test]
+async fn head_object_send_shape_is_unchanged() {
+    let server = mock(vec![response(
+        "200 OK",
+        &[("content-type", "text/plain"), ("x-oss-meta-sha256", "abc")],
+        "",
+    )])
+    .await;
+
+    let response: HeadObjectResponse = server
+        .client
+        .head_object("bucket-ok", "k")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.content_type.as_deref(), Some("text/plain"));
+    assert_eq!(
+        response.metadata.get("sha256").map(String::as_str),
+        Some("abc")
+    );
+    assert_eq!(response.content_length, Some(0));
+}
+
+#[tokio::test]
+async fn head_single_custom_response_header_fails_closed_without_a_bundle() {
+    // The linked Ali OSS example returns custom persistent metadata as
+    // individual headers (myheader1: myvalue1). With no
+    // x-oss-persistent-headers bundle, the strict allowlist still returns None
+    // instead of echoing the unknown header.
+    let server = mock(vec![response(
+        "200 OK",
+        &[("content-type", "text/plain"), ("myheader1", "myvalue1")],
+        "",
+    )])
+    .await;
+
+    let (_head, metadata) = server
+        .client
+        .head_object("bucket-ok", "k")
+        .send_with_copy_metadata()
+        .await
+        .unwrap();
+    assert!(metadata.is_none());
+}
+
+#[tokio::test]
+async fn copy_object_rejects_case_duplicate_replay_metadata_before_the_request() {
+    let server = mock(vec![]).await;
+    let metadata = CopyObjectMetadata {
+        metadata: BTreeMap::from([
+            ("Tag".to_owned(), "one".to_owned()),
+            ("tag".to_owned(), "two".to_owned()),
+        ]),
+        ..CopyObjectMetadata::default()
+    };
+    let error = server
+        .client
+        .copy_object("bucket-ok", "dst", "bucket-ok", "src")
+        .preserve_metadata(metadata)
+        .send()
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.invalid_input().expect("local rejection").operation,
+        Some(oss_native_sdk::Operation::CopyObject)
+    );
+    assert!(server.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn copy_object_metadata_modes_reject_mixed_setters_before_the_request() {
+    let copy_body = r#"<CopyObjectResult><ETag>"E"</ETag></CopyObjectResult>"#;
+    let server = mock(vec![ok(&[], copy_body); 4]).await;
+    let client = &server.client;
+    let copy = || client.copy_object("bucket-ok", "k", "bucket-ok", "k");
+    let snapshot = CopyObjectMetadata {
+        content_type: Some("text/plain".into()),
+        metadata: BTreeMap::from([("tag".into(), "replayed".into())]),
+        ..CopyObjectMetadata::default()
+    };
+
+    let mut results = Vec::new();
+    for (order, builder) in [
+        (
+            "preserve then metadata(empty)",
+            copy()
+                .preserve_metadata(snapshot.clone())
+                .metadata(BTreeMap::new()),
+        ),
+        (
+            "metadata(empty) then preserve",
+            copy()
+                .metadata(BTreeMap::new())
+                .preserve_metadata(snapshot.clone()),
+        ),
+        (
+            "preserve then replace_metadata(empty)",
+            copy()
+                .preserve_metadata(snapshot.clone())
+                .replace_metadata(BTreeMap::new()),
+        ),
+        (
+            "replace_metadata(empty) then preserve",
+            copy()
+                .replace_metadata(BTreeMap::new())
+                .preserve_metadata(snapshot),
+        ),
+    ] {
+        results.push((order, builder.send().await));
+    }
+
+    let requests = server.requests.lock().unwrap();
+    let sent_metadata: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            (
+                request.header("x-oss-metadata-directive"),
+                request.header("content-type"),
+                request.header("x-oss-meta-tag"),
+            )
+        })
+        .collect();
+    assert!(requests.is_empty(), "mixed setters sent {sent_metadata:?}");
+    for (order, result) in results {
+        let error = result.expect_err(order);
+        assert_eq!(
+            error.invalid_input().and_then(|invalid| invalid.operation),
+            Some(oss_native_sdk::Operation::CopyObject),
+            "{order}: {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn copy_object_metadata_modes_keep_last_setter_within_each_mode() {
+    let copy_body = r#"<CopyObjectResult><ETag>"E"</ETag></CopyObjectResult>"#;
+    let server = mock(vec![ok(&[], copy_body); 2]).await;
+    let client = &server.client;
+    let copy = || client.copy_object("bucket-ok", "k", "bucket-ok", "k");
+
+    copy()
+        .replace_metadata(BTreeMap::from([("tag".into(), "legacy".into())]))
+        .metadata(BTreeMap::new())
+        .send()
+        .await
+        .unwrap();
+    copy()
+        .preserve_metadata(CopyObjectMetadata {
+            content_type: Some("text/plain".into()),
+            metadata: BTreeMap::from([("tag".into(), "old".into())]),
+            ..CopyObjectMetadata::default()
+        })
+        .preserve_metadata(CopyObjectMetadata {
+            metadata: BTreeMap::from([("tag".into(), "new".into())]),
+            ..CopyObjectMetadata::default()
+        })
+        .send()
+        .await
+        .unwrap();
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].header("x-oss-metadata-directive"), None);
+    assert_eq!(requests[0].header("x-oss-meta-tag"), None);
+    assert_eq!(
+        requests[1].header("x-oss-metadata-directive"),
+        Some("REPLACE")
+    );
+    assert_eq!(requests[1].header("content-type"), None);
+    assert_eq!(requests[1].header("x-oss-meta-tag"), Some("new"));
+}
+
+#[tokio::test]
+async fn legacy_copy_metadata_path_is_unchanged_by_replay_validation() {
+    // The replay-only empty-name check must not tighten the existing
+    // `replace_metadata` behavior.
+    let copy_body = r#"<CopyObjectResult><ETag>"E"</ETag><LastModified>2018-12-28T09:41:56.000Z</LastModified></CopyObjectResult>"#;
+    let server = mock(vec![ok(&[], copy_body)]).await;
+    let metadata = BTreeMap::from([(String::new(), "legacy".to_owned())]);
+    server
+        .client
+        .copy_object("bucket-ok", "dst", "bucket-ok", "src")
+        .replace_metadata(metadata)
+        .send()
+        .await
+        .unwrap();
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].header("x-oss-meta-"), Some("legacy"));
+    assert_eq!(
+        requests[0].header("x-oss-metadata-directive"),
+        Some("REPLACE")
+    );
 }
