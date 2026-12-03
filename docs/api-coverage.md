@@ -1,20 +1,21 @@
 # OSS Rust SDK API Coverage
 
 **Repository:** `oss-native-sdk` (standalone crate)  
-**Status:** v0.1.0 scope contract; documentation reviewed 2026-12-02  
+**Status:** current scope contract; v0.1.0 extended 2026-12-03 with the Task 1
+browser operations (list/download/delete/restore). Documentation reviewed 2026-12-03.
 **Target API:** Alibaba Cloud OSS REST API (China site); async Rust; native V4 signing (`OSS4-HMAC-SHA256`)  
 **Boundary:** This document records official documentation and scope decisions only. It used no cloud credentials, made no OSS request, and incurred no charges. It does not modify the ObjPort application, other repositories, or `.git`.  
-**Framing:** This table defines what is promised, not proof that the full API is implemented. v0.1.0 serves only ObjPort's current slice; everything else is a backlog for later sessions, not a schedule.
+**Framing:** This table defines what is promised, not proof that the full API is implemented. The current slice serves only ObjPort's browser/document workflow; everything else is a backlog for later sessions, not a schedule.
 
 > Note: this review confirmed that Alibaba Cloud publishes an official Rust V2 preview repository, [alibabacloud-oss-rust-sdk-v2](https://github.com/aliyun/alibabacloud-oss-rust-sdk-v2), with the crates.io package `alibabacloud-oss-sdk-rust-v2-api-model` (`0.1.0-delta.1`). It is not a dependency of this slice; this document does not define its API or expand on it further. It is a reference for the official direction only.
 
 ## 1. Scope rules
 
-### 1.1 What counts as v0.1.0 coverage
+### 1.1 What counts as current coverage
 
-An operation is covered by v0.1.0 only if all of the following hold:
+An operation is covered only if all of the following hold:
 
-1. It is explicitly listed in the v0.1.0 rows of this table.
+1. It is explicitly listed in the operation table below.
 2. It has a public async API, and its request and response use this SDK's own typed models.
 3. Its request uses native V4 signing.
 4. The "Explicit boundary" column and the fields declared by the model documentation form the promised scope.
@@ -24,28 +25,28 @@ Consequently:
 
 - An unlisted operation is not covered, even if its REST path is similar or it belongs to the same official category.
 - Coverage is **operation-level, not field-level**. Modeling one field does not mean other optional request headers, response headers, or XML elements are modeled.
-- `GetBucketVersioning` is the only control-plane read in v0.1.0; it does not mean control-plane write support has started.
+- `GetBucketVersioning` is the only control-plane read; it does not mean control-plane write support has started.
 - This table does not issue conclusions such as "full OSS", "all APIs", or "all optional fields".
 
 ### 1.2 Explicitly not promised
 
 - No promise of all REST operations, all request headers, response headers, XML elements, or error codes.
-- No control plane other than `GetBucketVersioning`, including basic Bucket CRUD, ACL, Policy, Lifecycle, CORS, Logging, Replication, Inventory, Website, Tags, Encryption, WORM, AccessPoint, and similar families.
-- No download, listing, deletion, restore, version addressing, or other operations not yet listed in v0.1.0.
+- No control plane other than `GetBucketVersioning`, including basic Bucket CRUD, ACL, Policy, Lifecycle, CORS, Logging, Replication, Inventory, Website, Tags, Encryption, WORM, AccessPoint, and similar families. `ListBuckets` is a service-level read and does not start control-plane write support.
+- No operations beyond those listed in section 2, including `ListObjects` (V1), `ListObjectVersions`, `GetObjectMeta`, `UploadPartCopy`, `CleanRestoredObject`, ACL, symlink, tagging, or version-addressed requests.
+- No automatic paginator, retry, concurrency, resumable transfer, automatic partitioning, or checksum policy. Listing operations expose their documented cursors; this table does not add an aggregate paginator.
 - No specialized APIs: Vectors, Tables, AI VibeFlow, Resource pool QoS, LiveChannel, or OSS Agent.
 - No OSS-HDFS. It is a separate access service, not an operation family of this REST SDK.
 - No S3 compatibility semantics. This SDK targets the native OSS API.
-- No retry, concurrency, resumable transfer, automatic partitioning, or checksum policy. Even if added later, this table does not expand operation or field coverage.
 - No claim of real-cloud verification. Live verification with credentials and costs is a separate decision for the user's own environment.
 
-## 2. v0.1.0 promised operations
+## 2. Current promised operations
 
-v0.1.0 has exactly the nine operations below. "Typed surface" means the operation provides typed request/response models for this slice, not raw XML passthrough.
+The current scope has exactly the sixteen operations below. "Typed surface" means the operation provides typed request/response models for this slice, not raw XML passthrough. The first nine are the original v0.1.0 slice; the rest were added on 2026-12-03 for ObjPort's browser operations.
 
-| Operation | REST request | Official category | Typed surface | v0.1.0 | Explicit boundary |
+| Operation | REST request | Official category | Typed surface | Covered | Explicit boundary |
 |---|---|---|---|---|---|
 | [PutObject](https://help.aliyun.com/zh/oss/developer-reference/putobject) | `PUT /ObjectName` | Object / basic operations | request + response headers | Yes | Single PUT; the official per-request limit is 5 GB; larger objects require multipart. Models only fields used by this slice; does not promise all optional headers. |
-| [HeadObject](https://help.aliyun.com/zh/oss/developer-reference/headobject) | `HEAD /ObjectName` | Object / basic operations | request + response headers | Yes | Metadata only, no body; models core response headers; does not promise all `x-oss-*` fields or version-related fields. |
+| [HeadObject](https://help.aliyun.com/zh/oss/developer-reference/headobject) | `HEAD /ObjectName` | Object / basic operations | request + response headers | Yes | Metadata only, no body; models core response headers including raw and parsed `x-oss-restore`; does not promise all `x-oss-*` fields or version-related fields. |
 | [CopyObject](https://help.aliyun.com/zh/oss/developer-reference/copyobject) | `PUT /DestObjectName` with `x-oss-copy-source` | Object / basic operations | request + response headers | Yes | Single object copy; excludes `UploadPartCopy`; does not promise all condition, encryption, or metadata options. |
 | [InitiateMultipartUpload](https://help.aliyun.com/zh/oss/developer-reference/initiatemultipartupload) | `POST /ObjectName?uploads` | Object / multipart upload | request + response XML | Yes | Returns uploadId; does not promise all initialization options. |
 | [UploadPart](https://help.aliyun.com/zh/oss/developer-reference/uploadpart) | `PUT /ObjectName?partNumber=...&uploadId=...` | Object / multipart upload | request + response headers | Yes | Caller explicitly provides partNumber/uploadId; official constraints are 1–10,000 parts and 100 KB–5 GB (last part excepted); no automatic splitting. |
@@ -53,29 +54,37 @@ v0.1.0 has exactly the nine operations below. "Typed surface" means the operatio
 | [CompleteMultipartUpload](https://help.aliyun.com/zh/oss/developer-reference/completemultipartupload) | `POST /ObjectName?uploadId=...` | Object / multipart upload | request + response XML | Yes | Caller provides the PartNumber + ETag list; does not promise server-side reordering, completion, or extra validation policy. |
 | [AbortMultipartUpload](https://help.aliyun.com/zh/oss/developer-reference/abortmultipartupload) | `DELETE /ObjectName?uploadId=...` | Object / multipart upload | request + response headers | Yes | Cancels the specified uploadId only; does not clean up other incomplete multipart tasks. |
 | [GetBucketVersioning](https://help.aliyun.com/zh/oss/developer-reference/getbucketversioning) | `GET /?versioning` | Bucket / versioning | request + response XML | Yes (read-only) | Read-only versioning status; a missing `Status` means the bucket has never enabled versioning; excludes `PutBucketVersioning`, `ListObjectVersions`, or object operations by versionId. |
+| [ListBuckets](https://help.aliyun.com/zh/oss/developer-reference/listbuckets) | `GET /` | Service / discovery | request + response XML | Yes | Service-level read (canonical URI `/`); supports `prefix`/`marker`/`max-keys`; returns name, `Region`, `Location`, creation date, storage class, extranet endpoint. `ExtranetEndpoint` is reported only and is never routed to. |
+| [ListObjectsV2](https://help.aliyun.com/zh/oss/developer-reference/listobjectsv2) | `GET /?list-type=2` | Bucket / data reads | request + response XML | Yes | Supports `prefix`, `delimiter`, `continuation-token` (exposed as `token`), `start-after`, and `max-keys`; always requests `encoding-type=url`; exposes both continuation cursors and `Contents.RestoreInfo`. Does not fetch owner/version fields or add an aggregate paginator. |
+| [GetObject](https://help.aliyun.com/zh/oss/developer-reference/getobject) | `GET /ObjectName` | Object / basic operations | request + streamed response headers | Yes | Streams the success body without XML buffering; supports `Range` and `If-Match`; exposes ETag, CRC64, content length, and `Content-Range`. CRC64 is not recomputed locally. Error responses are read and classified before a stream is returned. |
+| [DeleteObject](https://help.aliyun.com/zh/oss/developer-reference/deleteobject) | `DELETE /ObjectName` | Object / basic operations | request + response headers | Yes | Deletes one object; no `versionId` in this slice. Response exposes `x-oss-version-id` and `x-oss-delete-marker`. |
+| [DeleteMultipleObjects](https://help.aliyun.com/zh/oss/developer-reference/deletemultipleobjects) | `POST /?delete` | Object / basic operations | request XML + response XML | Yes | 1-1000 keys; exact-body `Content-MD5`; quiet is caller-selected. Never infers success for a key OSS did not explicitly confirm; quiet blank body confirms only request acceptance. Confirmed and per-key error keys are retained exactly; per-key code/message are credential-scrubbed before exposure. |
+| [RestoreObject](https://help.aliyun.com/zh/oss/developer-reference/restoreobject) | `POST /ObjectName?restore` | Object / basic operations | request XML + response headers | Yes | Validates days 1-365 only; class-specific limits (Archive 1-7, Cold/Deep Cold 1-365) remain caller policy. Optional typed tier maps to `JobParameters.Tier`. Outcomes: Started (202), AlreadyRestored (200), InProgress (409 `RestoreAlreadyInProgress`). Parsed `restore_info` is Restored only with `ongoing-request="false"` plus a well-formed expiry HTTP date; otherwise Unknown with the raw value retained. |
+| [ListMultipartUploads](https://help.aliyun.com/zh/oss/developer-reference/listmultipartuploads) | `GET /?uploads` | Object / multipart upload | request + response XML | Yes | Supports `prefix`, `key-marker`, `upload-id-marker`, and `max-uploads`; exposes both `NextKeyMarker` and `NextUploadIdMarker`. A decoded `NextKeyMarker` is an opaque query cursor (for example `part%0Aname`), not a request path. No abort/cleanup policy. |
 
 ### 2.1 Typed-model boundary
 
-- v0.1.0 requests and success responses use this SDK's own typed models; raw XML or arbitrary JSON is not the public primary interface.
-- Only fields declared by the model documentation are in scope. Unmodeled response headers, XML elements, or request options are outside the v0.1.0 contract, even if the service or official page exposes them.
+- Request and success responses use this SDK's own typed models; raw XML or arbitrary JSON is not the public primary interface.
+- Only fields declared by the model documentation are in scope. Unmodeled response headers, XML elements, or request options are outside the contract, even if the service or official page exposes them.
 - Optional response fields use optional types; missing values are not automatically defaulted. For example, a missing `GetBucketVersioning.Status` means "never enabled", not `Suspended`.
-- v0.1.0 provides no generic paginator; only `ListParts` exposes its pagination parameters.
-- Error responses guarantee only the error model actually used by this slice; a complete OSS error-code enumeration is not promised.
+- The SDK provides no generic paginator; `ListParts`, `ListBuckets`, `ListObjectsV2`, and `ListMultipartUploads` expose their documented pagination parameters and cursors only.
+- List response models never infer deletion success for an omitted key: `DeleteMultipleObjects` reports only keys OSS explicitly confirms. In quiet mode a blank success body confirms only that the batch was accepted.
+- Error responses guarantee only the error model actually used by this slice; a complete OSS error-code enumeration is not promised. Known auth, signature, region, object-state, not-found, and timeout conditions are classified conservatively. A wrong-region `Endpoint` hint is retained only as a normalized bare hostname; reflected credential material (including case-normalized or percent-encoded forms) drops it, and the SDK never routes to the hint.
 - The crate's rustdoc/tests are the source of truth for fields; this table neither copies official field tables nor implies field completeness.
 
 ## 3. Official REST taxonomy
 
-The entries below are official operation-category starting points, used only as a future coverage map; they do not reproduce official documentation. The v0.1.0 column describes v0.1.0 only.
+The entries below are official operation-category starting points, used only as a future coverage map; they do not reproduce official documentation. The Current scope column describes the current slice only.
 
 ### 3.1 Layers
 
-| Layer | Official entry | Contents | v0.1.0 |
+| Layer | Official entry | Contents | Current scope |
 |---|---|---|---|
-| Service | [Service operations](https://help.aliyun.com/zh/oss/developer-reference/service-operations/) | `ListBuckets` and other account-level discovery | Not covered |
-| Region | [Region operations](https://help.aliyun.com/zh/oss/developer-reference/region-operations/) | `DescribeRegions` and other endpoint discovery | Not covered |
-| Bucket data reads | [Bucket operations](https://help.aliyun.com/zh/oss/developer-reference/bucket-operations/) / [Basic operations](https://help.aliyun.com/zh/oss/developer-reference/basic-operations/) | `ListObjects`, `ListObjectsV2`, and other bucket-level listings | Not covered |
+| Service | [Service operations](https://help.aliyun.com/zh/oss/developer-reference/service-operations/) | `ListBuckets` and other account-level discovery | `ListBuckets`; other discovery not covered |
+| Region | [Region operations](https://help.aliyun.com/zh/oss/developer-reference/region-operations/) | `DescribeRegions` and other endpoint discovery | Not covered; region appears only in `ListBuckets` bucket data |
+| Bucket data reads | [Bucket operations](https://help.aliyun.com/zh/oss/developer-reference/bucket-operations/) / [Basic operations](https://help.aliyun.com/zh/oss/developer-reference/basic-operations/) | `ListObjects`, `ListObjectsV2`, and other bucket-level listings | `ListObjectsV2`; V1 and other listings not covered |
 | Bucket control plane | [Bucket operations](https://help.aliyun.com/zh/oss/developer-reference/bucket-operations/) | Create/delete Bucket and all configuration subfamilies | Only `GetBucketVersioning` (read-only); the rest are not covered |
-| Object data plane | [Object operations](https://help.aliyun.com/zh/oss/developer-reference/object-operations/) | Upload, download, delete, copy, restore, multipart, ACL, symlink, tags | Only the 8 Object operations among the 9 promised operations |
+| Object data plane | [Object operations](https://help.aliyun.com/zh/oss/developer-reference/object-operations/) | Upload, download, delete, copy, restore, multipart, ACL, symlink, tags | 13 of the current scope are Object operations; ACL, symlink, tags, and other subresources are not covered |
 | Specialized resource models | [API reference index](https://help.aliyun.com/zh/oss/developer-reference/api-reference/) | Vectors, Tables, AI VibeFlow, Resource pool QoS, LiveChannel, OSS Agent | Not covered |
 | Non-REST / adjacent | [OSS-HDFS service](https://help.aliyun.com/zh/oss/user-guide/oss-hdfs/) | HDFS-semantics access service, not an OSS REST operation category | Not applicable |
 
@@ -87,7 +96,7 @@ All of the following are unimplemented except the read-only `GetBucketVersioning
 |---|---|---|
 | Basics and bucket lifecycle | [Basic operations](https://help.aliyun.com/zh/oss/developer-reference/basic-operations/) | `PutBucket`, `DeleteBucket`, `GetBucketInfo`, `GetBucketLocation`, `GetBucketStat` |
 | Permissions and access | [ACL](https://help.aliyun.com/zh/oss/developer-reference/acl/), [Policy](https://help.aliyun.com/zh/oss/developer-reference/authorization-policy/), [BlockAccess](https://help.aliyun.com/zh/oss/developer-reference/bllock-public-access-api/), [RequestPayment](https://help.aliyun.com/zh/oss/developer-reference/pay-by-requester/) | Bucket ACL, bucket policy, block public access, requester pays |
-| Versioning | [Versioning](https://help.aliyun.com/zh/oss/developer-reference/versioning-1/) | `PutBucketVersioning`, `GetBucketVersioning`, `ListObjectVersions`; v0.1.0 is read-only |
+| Versioning | [Versioning](https://help.aliyun.com/zh/oss/developer-reference/versioning-1/) | `PutBucketVersioning`, `GetBucketVersioning`, `ListObjectVersions`; current scope is read-only |
 | Lifecycle and replication | [Lifecycle](https://help.aliyun.com/zh/oss/developer-reference/lifecycle-2/), [Replication](https://help.aliyun.com/zh/oss/developer-reference/replication/) | Lifecycle rules, cross-region replication and RTC |
 | Assets and audit | [Inventory](https://help.aliyun.com/zh/oss/developer-reference/inventory-1/), [Logging](https://help.aliyun.com/zh/oss/developer-reference/logging-3/), [AccessMonitor](https://help.aliyun.com/zh/oss/developer-reference/access-tracking/), [Data Indexing](https://help.aliyun.com/zh/oss/developer-reference/data-indexing/) | Inventory, access logs, access tracking, metadata indexing |
 | Hosting and domains | [Website](https://help.aliyun.com/zh/oss/developer-reference/static-websites/), [CORS](https://help.aliyun.com/zh/oss/developer-reference/cors-2/), [Referer](https://help.aliyun.com/zh/oss/developer-reference/hotlink-protection-2/), [CNAME](https://help.aliyun.com/zh/oss/developer-reference/cname/), [TLS](https://help.aliyun.com/zh/oss/developer-reference/transport-layer-security/) | Static websites, CORS, hotlink protection, custom domains, TLS |
@@ -97,17 +106,17 @@ All of the following are unimplemented except the read-only `GetBucketVersioning
 
 ### 3.3 Object data-plane families
 
-| Group | Official entry | Includes (examples) | v0.1.0 |
+| Group | Official entry | Includes (examples) | Current scope |
 |---|---|---|---|
-| Basic operations | [Basic operations](https://help.aliyun.com/zh/oss/developer-reference/basic-operations-1/) | `PutObject`, `GetObject`, `HeadObject`, `CopyObject`, `AppendObject`, `DeleteObject`, `DeleteMultipleObjects`, `RestoreObject`, `SelectObject`, and more | Only `PutObject`, `HeadObject`, `CopyObject` |
-| Multipart upload | [Multipart upload](https://help.aliyun.com/zh/oss/developer-reference/multipart-upload-2/) | `InitiateMultipartUpload`, `UploadPart`, `UploadPartCopy`, `CompleteMultipartUpload`, `AbortMultipartUpload`, `ListMultipartUploads`, `ListParts` | 5; missing `UploadPartCopy`, `ListMultipartUploads` |
+| Basic operations | [Basic operations](https://help.aliyun.com/zh/oss/developer-reference/basic-operations-1/) | `PutObject`, `GetObject`, `HeadObject`, `CopyObject`, `AppendObject`, `DeleteObject`, `DeleteMultipleObjects`, `RestoreObject`, `SelectObject`, and more | `PutObject`, `GetObject`, `HeadObject`, `CopyObject`, `DeleteObject`, `DeleteMultipleObjects`, `RestoreObject`; `AppendObject`, `SelectObject` not covered |
+| Multipart upload | [Multipart upload](https://help.aliyun.com/zh/oss/developer-reference/multipart-upload-2/) | `InitiateMultipartUpload`, `UploadPart`, `UploadPartCopy`, `CompleteMultipartUpload`, `AbortMultipartUpload`, `ListMultipartUploads`, `ListParts` | All except `UploadPartCopy` |
 | Object ACL | [PutObjectACL](https://help.aliyun.com/zh/oss/developer-reference/putobjectacl), [GetObjectACL](https://help.aliyun.com/zh/oss/developer-reference/getobjectacl) | Read/write object ACL | Not covered |
 | Symlinks | [PutSymlink](https://help.aliyun.com/zh/oss/developer-reference/putsymlink), [GetSymlink](https://help.aliyun.com/zh/oss/developer-reference/getsymlink) | Create/read symlinks | Not covered |
 | Object tags | [PutObjectTagging](https://help.aliyun.com/zh/oss/developer-reference/putobjecttagging), [GetObjectTagging](https://help.aliyun.com/zh/oss/developer-reference/getobjecttagging), [DeleteObjectTagging](https://help.aliyun.com/zh/oss/developer-reference/deleteobjecttagging) | Add/get/delete object tags | Not covered |
 
 ### 3.4 Specialized and adjacent APIs
 
-These are specialized families with their own official entry points. They are not part of v0.1.0 core object coverage and do not automatically enter the core roadmap.
+These are specialized families with their own official entry points. They are not part of current core object coverage and do not automatically enter the core roadmap.
 
 | Family | Official entry | Description |
 |---|---|---|
@@ -121,16 +130,16 @@ These are specialized families with their own official entry points. They are no
 
 ## 4. Planned high-priority families
 
-Sorted by whether the object lifecycle becomes closed, not by operation count. Everything except v0.1.0 is **not covered**; these are only candidates for the next batches.
+Sorted by whether the object lifecycle becomes closed, not by operation count. Everything outside section 2 is **not covered**; these are only candidates for the next batches.
 
 | Priority | Family | Key operations | Official entry | Gap |
 |---|---|---|---|---|
-| P1 | Download | `GetObject`, `GetObjectMeta` | [GetObject](https://help.aliyun.com/zh/oss/developer-reference/getobject), [GetObjectMeta](https://help.aliyun.com/zh/oss/developer-reference/getobjectmeta) | No read path; needs streaming responses, Range, and conditional requests. |
-| P1 | Listing | `ListObjectsV2`, `ListObjects` (legacy), `ListObjectVersions` | [ListObjectsV2](https://help.aliyun.com/zh/oss/developer-reference/listobjectsv2), [ListObjects](https://help.aliyun.com/zh/oss/developer-reference/listobjects), [ListObjectVersions](https://help.aliyun.com/zh/oss/developer-reference/listobjectversions) | No object discovery/traversal; V2 first, V1 for compatibility only. |
-| P1 | Deletion | `DeleteObject`, `DeleteMultipleObjects` | [DeleteObject](https://help.aliyun.com/zh/oss/developer-reference/deleteobject), [DeleteMultipleObjects](https://help.aliyun.com/zh/oss/developer-reference/deletemultipleobjects) | No cleanup path; must handle versioned delete markers and per-item batch results. |
-| P1 | Restore | `RestoreObject`, `CleanRestoredObject` | [RestoreObject](https://help.aliyun.com/zh/oss/developer-reference/restoreobject), [CleanRestoredObject](https://help.aliyun.com/zh/oss/developer-reference/cleanrestoredobject) | Archive/Cold Archive read loop missing; restore state must enter the `HeadObject` model. |
-| P1 | Multipart gaps | `UploadPartCopy`, `ListMultipartUploads` | [UploadPartCopy](https://help.aliyun.com/zh/oss/developer-reference/uploadpartcopy), [ListMultipartUploads](https://help.aliyun.com/zh/oss/developer-reference/listmultipartuploads) | Server-side copy of large objects and discovery of incomplete uploads missing. |
-| P2 | Bucket discovery | `ListBuckets`, `DescribeRegions`, `GetBucketInfo`, `GetBucketLocation`, `GetBucketStat` | [ListBuckets](https://help.aliyun.com/zh/oss/developer-reference/listbuckets), [DescribeRegions](https://help.aliyun.com/zh/oss/developer-reference/describeregions), [GetBucketInfo](https://help.aliyun.com/zh/oss/developer-reference/getbucketinfo), [GetBucketLocation](https://help.aliyun.com/zh/oss/developer-reference/getbucketlocation), [GetBucketStat](https://help.aliyun.com/zh/oss/developer-reference/getbucketstat) | Still read-only; covers endpoint, location, and capacity diagnostics. |
+| P1 | Download | `GetObjectMeta` (GetObject is covered) | [GetObjectMeta](https://help.aliyun.com/zh/oss/developer-reference/getobjectmeta) | Metadata-only read; `GetObject` streaming, Range, and conditional requests are covered. |
+| P1 | Listing | `ListObjects` (legacy), `ListObjectVersions` (`ListObjectsV2` is covered) | [ListObjects](https://help.aliyun.com/zh/oss/developer-reference/listobjects), [ListObjectVersions](https://help.aliyun.com/zh/oss/developer-reference/listobjectversions) | V2 traversal is covered; V1 compatibility and version listing remain. |
+| P1 | Deletion | Versioned delete semantics (`DeleteObject`/`DeleteMultipleObjects` are covered) | [DeleteObject](https://help.aliyun.com/zh/oss/developer-reference/deleteobject), [DeleteMultipleObjects](https://help.aliyun.com/zh/oss/developer-reference/deletemultipleobjects) | No `versionId`; delete markers are reported but version addressing is not modeled. |
+| P1 | Restore | `CleanRestoredObject` (`RestoreObject` and parsed restore state are covered) | [CleanRestoredObject](https://help.aliyun.com/zh/oss/developer-reference/cleanrestoredobject) | Archive/Cold read loop is covered up to restore state; cleanup of restored copies remains. |
+| P1 | Multipart gaps | `UploadPartCopy` (`ListMultipartUploads` is covered) | [UploadPartCopy](https://help.aliyun.com/zh/oss/developer-reference/uploadpartcopy) | Server-side copy of large parts remains; incomplete-upload discovery is covered. |
+| P2 | Bucket discovery | `DescribeRegions`, `GetBucketInfo`, `GetBucketLocation`, `GetBucketStat` (`ListBuckets` is covered) | [DescribeRegions](https://help.aliyun.com/zh/oss/developer-reference/describeregions), [GetBucketInfo](https://help.aliyun.com/zh/oss/developer-reference/getbucketinfo), [GetBucketLocation](https://help.aliyun.com/zh/oss/developer-reference/getbucketlocation), [GetBucketStat](https://help.aliyun.com/zh/oss/developer-reference/getbucketstat) | Still read-only; endpoint, location, and capacity diagnostics remain. |
 | P2 | Object subresources | ACL, symlinks, object tags | See 3.3 | Add incrementally as actual use requires. |
 | P2 | Version addressing | `versionId` on Get/Head/Delete/List | [Versioning](https://help.aliyun.com/zh/oss/developer-reference/versioning-1/) | Read-only versioning state is not enough; versioned object semantics need confirmation. |
 | P3 | Bucket control plane | ACL, Lifecycle, CORS, Logging, Replication, etc. | See 3.2 | Large and outside ObjPort's current path; unscheduled by default. |
@@ -141,17 +150,18 @@ Phases are work splits, not date commitments; each phase can shrink independentl
 
 | Phase | Scope | Goal | Exit criteria | Explicitly not doing |
 |---|---|---|---|---|
-| v0.1.0 (current) | The nine operations in section 2 | Close ObjPort's current slice | All nine rows have typed models and tests; V4 and request/response fixture tests are reproducible | Other Object operations, control-plane writes, specialized families |
-| v0.2 | `GetObject`, `GetObjectMeta`, `ListObjectsV2`, `ListObjectVersions`, `ListMultipartUploads` | Establish the read path and traversal | Streaming/segmented reads, pagination tokens, empty results, and truncation behavior are tested; no forced caching of whole objects | Deletion, restore, part copy |
-| v0.3 | `DeleteObject`, `DeleteMultipleObjects`, `RestoreObject`, `CleanRestoredObject`, `UploadPartCopy` | Close the delete/restore/part-copy loop | Versioned delete markers, per-item batch results, restore state, and part-copy boundaries are tested | Bucket configuration writes |
-| v0.4 | `ListBuckets`, `DescribeRegions`, `GetBucketInfo`, `GetBucketLocation`, `GetBucketStat`; `versionId` parameters | Read-only diagnostics and version addressing | Runs with read-only permissions; versioned Get/Head/Delete behavior is tested | Control-plane writes such as `PutBucketVersioning` |
+| v0.1.0 (done) | The first nine operations in section 2 | Close ObjPort's original slice | All nine rows have typed models and tests; V4 and request/response fixture tests are reproducible | Other Object operations, control-plane writes, specialized families |
+| Task 1 (done 2026-12-03) | `GetObject`, `ListObjectsV2`, `DeleteObject`, `DeleteMultipleObjects`, `RestoreObject`, `ListMultipartUploads`, `ListBuckets` | Close the browser read/delete/restore loop | Exact signed request tests, streamed/truncated read tests, empty/truncated page tests, delete MD5/quiet/per-key tests, restore outcomes, parsed restore state, and error classification tests pass; no live-cloud call | `GetObjectMeta`, legacy `ListObjects`, `ListObjectVersions`, `UploadPartCopy`, `CleanRestoredObject`, version addressing, control-plane writes |
+| v0.2 | `GetObjectMeta`, `ListObjects`, `ListObjectVersions` | Fill read/traversal compatibility gaps | Pagination/version listing behavior and empty results are tested; no forced caching of whole objects | Deletion/restore changes, part copy |
+| v0.3 | `CleanRestoredObject`, `UploadPartCopy` | Close the remaining restore/part-copy loop | Restore cleanup and part-copy boundaries are tested | Bucket configuration writes |
+| v0.4 | `DescribeRegions`, `GetBucketInfo`, `GetBucketLocation`, `GetBucketStat`; `versionId` parameters | Read-only diagnostics and version addressing | Runs with read-only permissions; versioned Get/Head/Delete behavior is tested | Control-plane writes such as `PutBucketVersioning` |
 | v0.5 | Bucket configuration reads; writes only after explicit demand | Extend read-only diagnostics to configuration | Each family gets its own scope, models, and tests; no "all-in-one" claims | Full control plane, all optional fields |
 | Specialized track | Vectors, Tables, AI VibeFlow, QoS, LiveChannel, OSS Agent | Independent resource/protocol models | Independent design, entry points, and tests; not mixed into the core object table | Automatic inclusion in the core SDK |
 | Non-REST track | OSS-HDFS | Independent access service | Separate product decision | Counting toward this REST SDK's coverage |
 
 ## 6. Status terms and maintenance
 
-- `v0.1.0` — explicitly promised by this slice; not proof of complete implementation.
+- `Covered` — explicitly promised by this slice; not proof of complete implementation.
 - `Not covered` — the repository currently has no corresponding public API/typed model, or only scattered internal code.
 - `Yes (read-only)` — read only; no same-family write.
 - `Not applicable` — not an OSS REST operation; cannot be counted in this table.
@@ -166,7 +176,7 @@ Maintenance rules:
 
 ## 7. Official sources
 
-All entries below are Alibaba Cloud official pages or official repositories accessed on 2026-12-02. They are linked only, not reproduced in full.
+All entries below are Alibaba Cloud official pages or official repositories accessed on 2026-12-02 and 2026-12-03. They are linked only, not reproduced in full.
 
 | Source | URL |
 |---|---|
@@ -182,6 +192,13 @@ All entries below are Alibaba Cloud official pages or official repositories acce
 | Object operations | https://help.aliyun.com/zh/oss/developer-reference/object-operations/ |
 | Multipart upload | https://help.aliyun.com/zh/oss/developer-reference/multipart-upload-2/ |
 | Versioning | https://help.aliyun.com/zh/oss/developer-reference/versioning-1/ |
+| ListBuckets | https://help.aliyun.com/zh/oss/developer-reference/listbuckets |
+| ListObjectsV2 | https://help.aliyun.com/zh/oss/developer-reference/listobjectsv2 |
+| GetObject | https://help.aliyun.com/zh/oss/developer-reference/getobject |
+| DeleteObject | https://help.aliyun.com/zh/oss/developer-reference/deleteobject |
+| DeleteMultipleObjects | https://help.aliyun.com/zh/oss/developer-reference/deletemultipleobjects |
+| RestoreObject | https://help.aliyun.com/zh/oss/developer-reference/restoreobject |
+| ListMultipartUploads | https://help.aliyun.com/zh/oss/developer-reference/listmultipartuploads |
 | OSS Vectors | https://help.aliyun.com/zh/oss/developer-reference/apis-for-operations-on-vector-buckets/ |
 | OSS Tables | https://help.aliyun.com/zh/oss/developer-reference/tablebucket-api/ |
 | AI VibeFlow | https://help.aliyun.com/zh/oss/developer-reference/ai-vibeflow-operation/ |

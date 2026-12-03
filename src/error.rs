@@ -12,6 +12,13 @@ pub enum Operation {
     CompleteMultipartUpload,
     AbortMultipartUpload,
     GetBucketVersioning,
+    ListBuckets,
+    ListObjectsV2,
+    GetObject,
+    DeleteObject,
+    DeleteMultipleObjects,
+    RestoreObject,
+    ListMultipartUploads,
 }
 
 impl Operation {
@@ -27,14 +34,29 @@ impl Operation {
             Self::CompleteMultipartUpload => "CompleteMultipartUpload",
             Self::AbortMultipartUpload => "AbortMultipartUpload",
             Self::GetBucketVersioning => "GetBucketVersioning",
+            Self::ListBuckets => "ListBuckets",
+            Self::ListObjectsV2 => "ListObjectsV2",
+            Self::GetObject => "GetObject",
+            Self::DeleteObject => "DeleteObject",
+            Self::DeleteMultipleObjects => "DeleteMultipleObjects",
+            Self::RestoreObject => "RestoreObject",
+            Self::ListMultipartUploads => "ListMultipartUploads",
         }
     }
 
     /// Whether the operation mutates server-side state.
     pub fn may_mutate(self) -> bool {
-        !matches!(
+        matches!(
             self,
-            Self::HeadObject | Self::ListParts | Self::GetBucketVersioning
+            Self::PutObject
+                | Self::CopyObject
+                | Self::InitiateMultipartUpload
+                | Self::UploadPart
+                | Self::CompleteMultipartUpload
+                | Self::AbortMultipartUpload
+                | Self::DeleteObject
+                | Self::DeleteMultipleObjects
+                | Self::RestoreObject
         )
     }
 }
@@ -71,6 +93,12 @@ pub struct ServiceError {
     pub request_id: Option<String>,
     pub host_id: Option<String>,
     pub ec: Option<String>,
+    /// The endpoint OSS says the bucket belongs to, parsed from a wrong-region
+    /// or redirect error document. Only a normalized bare hostname (lowercase,
+    /// no scheme/userinfo/port/path/query/fragment/percent escape) is retained;
+    /// any reflected credential drops the hint. It is reported only; the SDK
+    /// never follows or routes to it.
+    pub endpoint: Option<String>,
     pub recommend_doc: Option<String>,
     pub server_time_ms: Option<u64>,
     /// Conservative SDK assessment: the mutation may still have been applied.
@@ -102,6 +130,90 @@ impl ServiceError {
     pub fn is_redirect(&self) -> bool {
         (300..400).contains(&self.http_status)
     }
+
+    /// The service answered with HTTP 408 or 504.
+    ///
+    /// A transport-level timeout (no HTTP response headers) is reported as
+    /// [`crate::Error::OutcomeUnknown`] with phase `Transport` instead.
+    pub fn is_timeout(&self) -> bool {
+        self.http_status == 408 || self.http_status == 504
+    }
+
+    /// The request was rejected for authentication or authorization.
+    ///
+    /// A 401 is always an auth failure. A 403 is only classified as auth when
+    /// it carries a known auth code: a bare 403 (for example a `HEAD` response
+    /// with no body) is left unclassified rather than guessed, because it can
+    /// also mean an object-state problem such as `InvalidObjectState`.
+    /// `RequestId` and `EC` stay in `ServiceError` for diagnostics.
+    pub fn is_auth_failure(&self) -> bool {
+        if self.http_status == 401 {
+            return true;
+        }
+        matches!(
+            self.code.as_deref(),
+            Some(
+                "AccessDenied"
+                    | "SignatureDoesNotMatch"
+                    | "InvalidAccessKeyId"
+                    | "SecurityTokenExpired"
+                    | "InvalidSecurityToken"
+                    | "NoPermission"
+                    | "UserDisable"
+            )
+        )
+    }
+
+    /// `403 AccessDenied`: the identity or bucket policy denied the request.
+    pub fn is_access_denied(&self) -> bool {
+        self.is_code("AccessDenied")
+    }
+
+    /// `403 SignatureDoesNotMatch`: the V4 signature did not verify.
+    pub fn is_signature_mismatch(&self) -> bool {
+        self.is_code("SignatureDoesNotMatch")
+    }
+
+    /// `InvalidAccessKeyId` or an expired/invalid STS token.
+    pub fn is_invalid_access_key(&self) -> bool {
+        self.is_code("InvalidAccessKeyId")
+            || self.is_code("SecurityTokenExpired")
+            || self.is_code("InvalidSecurityToken")
+    }
+
+    /// A restore job for this object is already in progress.
+    ///
+    /// Documented `409 RestoreAlreadyInProgress`. Unlike a generic conflict,
+    /// this is an expected state produced by repeating a restore request; it
+    /// does not mean the restore failed.
+    pub fn is_restore_in_progress(&self) -> bool {
+        self.http_status == 409 && self.is_code("RestoreAlreadyInProgress")
+    }
+
+    /// The endpoint used does not serve the bucket or is the wrong region.
+    ///
+    /// OSS documents a redirect / `PermanentRedirect` error whose
+    /// `Endpoint` element names the endpoint to use. The SDK reports that
+    /// sanitized endpoint in [`ServiceError::endpoint`] and **never follows or
+    /// routes to it**; the caller must rebuild the client explicitly after
+    /// confirming the endpoint is trusted.
+    pub fn is_wrong_region(&self) -> bool {
+        self.http_status == 301
+            || self.http_status == 307
+            || self.http_status == 308
+            || self.is_code("PermanentRedirect")
+            || self.is_code("IllegalLocationConstraintException")
+    }
+
+    /// The object exists in an archival class and has not been restored.
+    ///
+    /// OSS reports this as `403 InvalidObjectState` (the object is in
+    /// `Archive`, `ColdArchive`, or `DeepColdArchive`) when a read is attempted
+    /// without a completed restore. Call [`crate::Client::restore_object`]
+    /// first, then retry the read.
+    pub fn is_object_unrestored(&self) -> bool {
+        self.http_status == 403 && self.is_code("InvalidObjectState")
+    }
 }
 
 impl fmt::Display for ServiceError {
@@ -115,6 +227,9 @@ impl fmt::Display for ServiceError {
         }
         if let Some(ec) = &self.ec {
             write!(f, ", EC {ec}")?;
+        }
+        if let Some(endpoint) = &self.endpoint {
+            write!(f, ", endpoint {endpoint}")?;
         }
         if let Some(message) = &self.message {
             write!(f, ": {message}")?;
@@ -293,6 +408,19 @@ impl Error {
         self.service().is_some_and(|error| error.is_code(code))
     }
 
+    /// Whether this is an HTTP 404 service rejection (object or bucket).
+    pub fn is_not_found(&self) -> bool {
+        self.service().is_some_and(ServiceError::is_not_found)
+    }
+
+    /// Whether this is a service-level timeout (HTTP 408 or 504).
+    ///
+    /// A transport timeout is reported as [`Error::OutcomeUnknown`] with phase
+    /// `Transport` instead; check `unknown().phase` for that case.
+    pub fn is_timeout(&self) -> bool {
+        self.service().is_some_and(ServiceError::is_timeout)
+    }
+
     /// Whether a mutating request may have been applied server-side.
     ///
     /// When true, reconcile with HEAD or ListParts instead of retrying blindly.
@@ -330,5 +458,61 @@ impl std::error::Error for Error {
                 .map(|source| source as &(dyn std::error::Error + 'static)),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn service(http_status: u16, code: Option<&str>) -> ServiceError {
+        ServiceError {
+            http_status,
+            code: code.map(ToOwned::to_owned),
+            message: None,
+            request_id: Some("req-1".into()),
+            host_id: None,
+            ec: Some("0000-00000001".into()),
+            endpoint: None,
+            recommend_doc: None,
+            server_time_ms: None,
+            may_have_applied: false,
+        }
+    }
+
+    #[test]
+    fn service_error_classifies_the_required_conditions() {
+        assert!(service(404, Some("NoSuchKey")).is_not_found());
+        assert!(service(409, Some("FileAlreadyExists")).is_already_exists());
+        assert!(service(403, Some("InvalidObjectState")).is_object_unrestored());
+        assert!(service(409, Some("RestoreAlreadyInProgress")).is_restore_in_progress());
+        assert!(service(301, None).is_wrong_region());
+        assert!(service(308, Some("PermanentRedirect")).is_wrong_region());
+        assert!(service(408, None).is_timeout());
+        assert!(service(504, Some("RequestTimeout")).is_timeout());
+        assert!(!service(404, Some("NoSuchKey")).is_timeout());
+    }
+
+    #[test]
+    fn auth_classification_requires_a_known_code_on_403() {
+        assert!(service(401, None).is_auth_failure());
+        assert!(service(403, Some("AccessDenied")).is_auth_failure());
+        assert!(service(403, Some("SignatureDoesNotMatch")).is_auth_failure());
+        assert!(service(403, Some("InvalidAccessKeyId")).is_auth_failure());
+        assert!(service(403, Some("SecurityTokenExpired")).is_auth_failure());
+        // A bare 403 or an object-state 403 is not guessed as auth.
+        assert!(!service(403, None).is_auth_failure());
+        assert!(!service(403, Some("InvalidObjectState")).is_auth_failure());
+        assert!(!service(404, Some("NoSuchKey")).is_auth_failure());
+    }
+
+    #[test]
+    fn error_conveniences_delegate_to_service_classification() {
+        let error = Error::Service(Box::new(service(404, Some("NoSuchKey"))));
+        assert!(error.is_not_found());
+        assert!(!error.is_timeout());
+        let error = Error::Service(Box::new(service(409, None)));
+        assert!(!error.is_not_found());
+        assert!(!error.is_ambiguous_mutation());
     }
 }

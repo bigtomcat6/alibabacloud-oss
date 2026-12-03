@@ -19,7 +19,9 @@ pub(crate) struct Header {
 pub(crate) struct SigningInput<'a> {
     pub method: &'a str,
     pub region: &'a str,
-    pub bucket: &'a str,
+    /// `None` for service-level requests (`ListBuckets`), whose canonical URI
+    /// is `/`.
+    pub bucket: Option<&'a str>,
     pub key: Option<&'a str>,
     /// Decoded query parameters. A `None` value is sent and signed without `=`.
     pub query: &'a [(String, Option<String>)],
@@ -69,8 +71,12 @@ fn additional_header_names(input: &SigningInput<'_>) -> Vec<String> {
 
 fn canonical_request(input: &SigningInput<'_>, additional: &[String]) -> String {
     // OSS signs `/{bucket}/{key}`, while a virtual-hosted request URL only
-    // carries `/{key}`. The bucket prefix below is authoritative.
-    let mut path = format!("/{}/", input.bucket);
+    // carries `/{key}`. The bucket prefix below is authoritative. Service-level
+    // requests (no bucket) sign the root path `/`.
+    let mut path = match input.bucket {
+        Some(bucket) => format!("/{bucket}/"),
+        None => "/".to_owned(),
+    };
     if let Some(key) = input.key {
         path.push_str(key);
     }
@@ -234,7 +240,7 @@ mod tests {
         let input = SigningInput {
             method: "PUT",
             region: "cn-hangzhou",
-            bucket: "bucket",
+            bucket: Some("bucket"),
             key: Some("1234+-/123/1.txt"),
             query: &query,
             headers: &headers,
@@ -283,7 +289,7 @@ mod tests {
         let input = SigningInput {
             method: "PUT",
             region: "cn-hangzhou",
-            bucket: "bucket",
+            bucket: Some("bucket"),
             key: Some("1234+-/123/1.txt"),
             query: &query,
             headers: &headers,
@@ -322,7 +328,7 @@ mod tests {
         let input = SigningInput {
             method: "PUT",
             region: "cn-hangzhou",
-            bucket: "bucket",
+            bucket: Some("bucket"),
             key: Some("1234+-/123/1.txt"),
             query: &query,
             headers: &headers,
@@ -361,7 +367,7 @@ mod tests {
         let input = SigningInput {
             method: "PUT",
             region: "cn-hangzhou",
-            bucket: "examplebucket",
+            bucket: Some("examplebucket"),
             key: Some("exampleobject"),
             query: &[],
             headers: &headers,
@@ -393,6 +399,29 @@ mod tests {
     }
 
     #[test]
+    fn service_level_request_signs_root_path_without_a_bucket() {
+        let headers = headers(&[
+            ("x-oss-content-sha256", "UNSIGNED-PAYLOAD"),
+            ("x-oss-date", "20231216T162057Z"),
+        ]);
+        let input = SigningInput {
+            method: "GET",
+            region: "cn-hangzhou",
+            bucket: None,
+            key: None,
+            query: &[],
+            headers: &headers,
+            additional_headers: &[],
+            datetime: datetime!(2023-12-16 16:20:57 UTC),
+        };
+        let signed = sign(input, "ak", "sk");
+        assert_eq!(
+            signed.canonical_request,
+            "GET\n/\n\nx-oss-content-sha256:UNSIGNED-PAYLOAD\nx-oss-date:20231216T162057Z\n\n\nUNSIGNED-PAYLOAD"
+        );
+    }
+
+    #[test]
     fn additional_headers_are_lowercased_sorted_and_deduped() {
         let headers = headers(&[
             ("Content-Length", "3"),
@@ -409,7 +438,7 @@ mod tests {
         let input = SigningInput {
             method: "PUT",
             region: "cn-hangzhou",
-            bucket: "b",
+            bucket: Some("b"),
             key: Some("k"),
             query: &[],
             headers: &headers,

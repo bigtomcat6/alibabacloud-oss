@@ -42,6 +42,41 @@ pub(crate) fn check_bucket(bucket: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate a bucket-name marker used by `ListBuckets`.
+///
+/// A previous `NextMarker` from OSS is a valid bucket name, but the marker is
+/// not validated as a new bucket name to create: it only needs to be a
+/// non-empty, control-free string. OSS may also return an empty `NextMarker`
+/// when the last page is reached; callers should not send that value.
+pub(crate) fn check_bucket_marker(marker: &str) -> Result<(), String> {
+    if marker.is_empty() {
+        return Err("bucket marker must not be empty".into());
+    }
+    if marker.len() > 255 {
+        return Err("bucket marker must be at most 255 bytes".into());
+    }
+    if marker.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+        return Err("bucket marker must not contain control characters".into());
+    }
+    Ok(())
+}
+
+/// Validate a multipart `key-marker` / `NextKeyMarker` cursor.
+///
+/// The value is an opaque key cursor echoed by OSS, not a request object path:
+/// it is sent as a query value and percent-encoded, so it is not subject to
+/// [`check_key`] path rules. For example, a decoded `%0A` newline is a valid
+/// cursor. Only the documented key length and a non-empty value are enforced.
+pub(crate) fn check_key_marker(marker: &str) -> Result<(), String> {
+    if marker.is_empty() {
+        return Err("key marker must not be empty".into());
+    }
+    if marker.len() > 1023 {
+        return Err("key marker must be at most 1023 bytes".into());
+    }
+    Ok(())
+}
+
 /// Validate an object key (or copy source key).
 ///
 /// Raw keys are accepted (including spaces, `+`, `%`, and UTF-8) except for the
@@ -99,6 +134,49 @@ pub(crate) fn check_part_number(part_number: u32) -> Result<(), String> {
 pub(crate) fn check_max_parts(max_parts: u32) -> Result<(), String> {
     if !(1..=1000).contains(&max_parts) {
         return Err("max_parts must be within 1..=1000".into());
+    }
+    Ok(())
+}
+
+/// Validate a listing `prefix` (or `delimiter`-friendly search prefix).
+///
+/// An empty prefix is valid and means "no narrowing". A prefix is not an object
+/// key and is not path-normalized by OSS, so dot segments are allowed; only the
+/// documented unsafe gaps are rejected (leading `/`, control characters, over
+/// 1023 bytes).
+pub(crate) fn check_prefix(prefix: &str) -> Result<(), String> {
+    if prefix.len() > 1023 {
+        return Err("prefix must be at most 1023 bytes".into());
+    }
+    if prefix.starts_with('/') {
+        return Err("prefix must not start with '/'".into());
+    }
+    if prefix.bytes().any(|byte| byte < 0x20) {
+        return Err("prefix must not contain ASCII control characters".into());
+    }
+    Ok(())
+}
+
+/// Validate `max-keys` / `max-uploads`: 1..=1000.
+pub(crate) fn check_max_keys(max_keys: u32) -> Result<(), String> {
+    if !(1..=1000).contains(&max_keys) {
+        return Err("max_keys must be within 1..=1000".into());
+    }
+    Ok(())
+}
+
+/// Validate the `days` value of `RestoreObject`: 1..=365.
+pub(crate) fn check_restore_days(days: u32) -> Result<(), String> {
+    if !(1..=365).contains(&days) {
+        return Err("restore days must be within 1..=365".into());
+    }
+    Ok(())
+}
+
+/// Validate a delete-multiple object list: 1..=1000 keys.
+pub(crate) fn check_delete_keys(len: usize) -> Result<(), String> {
+    if !(1..=1000).contains(&len) {
+        return Err("DeleteMultipleObjects accepts 1..=1000 keys per request".into());
     }
     Ok(())
 }
@@ -177,6 +255,111 @@ fn hex_value(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
+}
+
+/// Compute the RFC 1321 MD5 digest used by `Content-MD5`.
+///
+/// OSS requires the base64-encoded MD5 of the exact request body for
+/// `DeleteMultipleObjects`. The SDK computes it locally so the body and the
+/// signed digest are always derived from the same bytes.
+pub(crate) fn md5(input: &[u8]) -> [u8; 16] {
+    const SHIFTS: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+
+    let mut a0: u32 = 0x67452301;
+    let mut b0: u32 = 0xefcdab89;
+    let mut c0: u32 = 0x98badcfe;
+    let mut d0: u32 = 0x10325476;
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut padded = input.to_vec();
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_le_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut words = [0u32; 16];
+        for (index, word) in words.iter_mut().enumerate() {
+            *word = u32::from_le_bytes([
+                chunk[index * 4],
+                chunk[index * 4 + 1],
+                chunk[index * 4 + 2],
+                chunk[index * 4 + 3],
+            ]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for index in 0..64 {
+            let (function, word_index) = match index {
+                0..=15 => ((b & c) | (!b & d), index),
+                16..=31 => ((d & b) | (!d & c), (5 * index + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * index + 5) % 16),
+                _ => (c ^ (b | !d), (7 * index) % 16),
+            };
+            let next = a
+                .wrapping_add(function)
+                .wrapping_add(K[index])
+                .wrapping_add(words[word_index]);
+            let shifted = next.rotate_left(SHIFTS[index]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(shifted);
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+
+    let mut digest = [0u8; 16];
+    for (index, word) in [a0, b0, c0, d0].iter().enumerate() {
+        digest[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    digest
+}
+
+/// Base64-encode with the standard `+/` alphabet and `=` padding, as required
+/// for `Content-MD5` and the `x-oss-err` header.
+pub(crate) fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let bytes = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(TABLE[(bytes[0] >> 2) as usize] as char);
+        out.push(TABLE[(((bytes[0] & 0x03) << 4) | (bytes[1] >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((bytes[1] & 0x0f) << 2) | (bytes[2] >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(bytes[2] & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 /// An ETag value as returned by OSS.
@@ -278,5 +461,62 @@ mod tests {
         assert_eq!(etag.as_str(), "\"ABC123\"");
         assert_eq!(etag.without_quotes(), "ABC123");
         assert!(ETag::parse("  ").is_err());
+    }
+
+    #[test]
+    fn md5_matches_rfc1321_vectors() {
+        let hex = |digest: [u8; 16]| {
+            digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        assert_eq!(hex(md5(b"")), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(hex(md5(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            hex(md5(b"message digest")),
+            "f96b697d7cb7938d525a2f31aaf161d0"
+        );
+        assert_eq!(
+            hex(md5(
+                b"12345678901234567890123456789012345678901234567890123456789012345678901234567890"
+            )),
+            "57edf4a22be3c955ac49da2e2107b67a"
+        );
+    }
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_encode(b"Hello"), "SGVsbG8=");
+    }
+
+    #[test]
+    fn listing_prefix_limits_are_enforced() {
+        assert!(check_prefix("").is_ok());
+        assert!(check_prefix("dir/").is_ok());
+        assert!(check_prefix("/abs").is_err());
+        assert!(check_prefix("bad\nprefix").is_err());
+        assert!(check_bucket_marker("").is_err());
+        assert!(check_bucket_marker("bucket-ok").is_ok());
+        assert!(check_bucket_marker("bad\tmarker").is_err());
+        assert!(check_key_marker("").is_err());
+        assert!(check_key_marker("part\nname").is_ok());
+        assert!(check_key_marker(&"k".repeat(1023)).is_ok());
+        assert!(check_key_marker(&"k".repeat(1024)).is_err());
+        assert!(check_max_keys(0).is_err());
+        assert!(check_max_keys(1000).is_ok());
+        assert!(check_max_keys(1001).is_err());
+        assert!(check_restore_days(0).is_err());
+        assert!(check_restore_days(1).is_ok());
+        assert!(check_restore_days(365).is_ok());
+        assert!(check_restore_days(366).is_err());
+        assert!(check_delete_keys(0).is_err());
+        assert!(check_delete_keys(1000).is_ok());
+        assert!(check_delete_keys(1001).is_err());
     }
 }

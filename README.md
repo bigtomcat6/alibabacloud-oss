@@ -5,10 +5,11 @@ REST API**, using the official OSS V4 request signature
 (`OSS4-HMAC-SHA256`).
 
 This is deliberately **not** an S3 client and not a general-purpose OSS SDK.
-It exists to serve one application's upload/copy/multipart workflow, with an
-emphasis on unambiguous failure semantics over breadth.
+It exists to serve one application's upload/copy/multipart and browser
+read/delete/restore workflow, with an emphasis on unambiguous failure semantics
+over breadth.
 
-- Crate: `oss-native-sdk` (v0.1.0, `publish = false`)
+- Crate: `oss-native-sdk` (v0.1.0 extended with Task 1, `publish = false`)
 - License: Apache-2.0
 - Scope contract: [`docs/api-coverage.md`](docs/api-coverage.md)
 
@@ -17,16 +18,23 @@ emphasis on unambiguous failure semantics over breadth.
 | Operation | Method / path | Notes |
 |---|---|---|
 | `PutObject` | `PUT /{key}` | bytes or known-length stream |
-| `HeadObject` | `HEAD /{key}` | metadata, no body |
+| `HeadObject` | `HEAD /{key}` | metadata, restore state, no body |
 | `CopyObject` | `PUT /{key}` + `x-oss-copy-source` | same or cross bucket |
 | `InitiateMultipartUpload` | `POST /{key}?uploads` | returns upload id |
 | `UploadPart` | `PUT /{key}?partNumber&uploadId` | bytes or known-length stream |
 | `ListParts` | `GET /{key}?uploadId` | marker pagination |
 | `CompleteMultipartUpload` | `POST /{key}?uploadId` | explicit part list |
 | `AbortMultipartUpload` | `DELETE /{key}?uploadId` | |
-| `GetBucketVersioning` | `GET /?versioning` | the only control-plane call |
+| `GetBucketVersioning` | `GET /?versioning` | the only Bucket control-plane call |
+| `ListBuckets` | `GET /` | service-level; prefix/marker/max-keys |
+| `ListObjectsV2` | `GET /{bucket}?list-type=2` | prefix/delimiter/token/start-after |
+| `GetObject` | `GET /{key}` | streamed body; `Range`/`If-Match` |
+| `DeleteObject` | `DELETE /{key}` | |
+| `DeleteMultipleObjects` | `POST /?delete` | 1-1000 keys; exact `Content-MD5` |
+| `RestoreObject` | `POST /{key}?restore` | days 1-365; optional tier |
+| `ListMultipartUploads` | `GET /?uploads` | both pagination cursors |
 
-Anything not in that table is out of scope. See `docs/api-coverage.md` for the
+Any operation not in that table is out of scope. See `docs/api-coverage.md` for the
 operation-level contract and the explicitly non-promised surface.
 
 ## Quick start
@@ -207,6 +215,73 @@ copy ignores source metadata and takes request metadata - use `metadata(...)` or
 `replace_metadata(...)` to be explicit. Encryption is never inherited; set it
 explicitly with the typed `ServerSideEncryption`.
 
+### Browser operations: listings, streamed reads, deletes, restore
+
+`ListBuckets` and `ListObjectsV2` expose the documented pagination cursors
+(`marker`/`next_marker`, `continuation_token`/`next_continuation_token`);
+`ListObjectsV2` and `ListMultipartUploads` always request `encoding-type=url`
+where the API supports it (`ListBuckets` does not define that parameter). Keys
+and cursors are read as exact XML text and only then percent-decoded: a trailing
+space in `<Key>draft </Key>` stays part of the key, so it cannot be mistaken for
+the requested `draft`. Numeric, boolean, date, and enum scalars are trimmed.
+Decoding is strict percent decoding: `%20` is a space, a literal `+` remains `+`,
+and malformed escapes are reported as `OutcomeUnknown` (`Decode`) instead of
+producing a partially decoded key. A decoded multipart `NextKeyMarker` is an
+opaque query cursor, not a request path: `part%0Aname` decodes to a value that is
+percent-encoded again for the next page. `Contents.RestoreInfo` is parsed into
+the same `RestoreInfo` model used by `HeadObject`'s `x-oss-restore`.
+
+`GetObject` never buffers or XML-parses a success body: bytes are streamed as
+they arrive, with response headers (`ETag`, CRC64, content length, `Content-Range`,
+storage class) exposed before the body. `Range` and `If-Match` are sent and
+signed as additional headers. The stream checks the received byte count against
+the declared `Content-Length`; a truncated or overlong body produces one
+`OutcomeUnknown` with phase `Body` and `may_have_applied = false`. CRC64 is
+exposed but not recomputed by the SDK. Non-2xx responses are read and classified
+before any stream is returned, so `403 InvalidObjectState` is a normal service
+error, not a broken stream.
+
+`DeleteObject` is a single `DELETE`. `DeleteMultipleObjects` sends at most 1000
+keys and computes the exact-body `Content-MD5` locally. Its response never
+infers success for a key OSS did not confirm: verbose mode lists only explicitly
+deleted keys and OSS omits failures from its documented body, so a missing key is
+not a success; quiet mode returns an empty body and confirms only that the batch
+was accepted. Any per-key error element a compatible service supplies is
+exposed as key/code/message. The key is retained exactly for reconciliation;
+service-controlled code and message are scrubbed with the same credential
+redactor as the rest of the request diagnostics.
+
+`RestoreObject` validates `days` in 1-365 and leaves the class-specific limits
+(Archive 1-7, Cold/Deep Cold Archive 1-365) to the caller. An optional typed tier
+is sent as `JobParameters.Tier`. The result is explicit: `Started` (202),
+`AlreadyRestored` (200), or `InProgress` (documented 409
+`RestoreAlreadyInProgress`); the request id remains in diagnostics. `HeadObject`
+keeps the raw `x-oss-restore` string and adds a parsed `restore_info`.
+`Restored` requires `ongoing-request="false"` **and** a well-formed
+`expiry-date` HTTP date; a missing, empty, or unparseable expiry stays `Unknown`
+with the raw value retained.
+
+### Error classification and wrong-region endpoints
+
+`ServiceError` keeps `RequestId` and `EC` and now classifies the failures this
+workflow must branch on: auth/permission (`AccessDenied`, `SignatureDoesNotMatch`,
+invalid AccessKey/STS), wrong region/endpoint, object not restored
+(`InvalidObjectState`), already exists (`FileAlreadyExists`), not found,
+redirects, and service timeouts
+(408/504). A bare 403 is not guessed as auth because it can also be an
+object-state failure. `Error::is_not_found` and `Error::is_timeout` are
+conveniences; a transport timeout remains `OutcomeUnknown` with phase
+`Transport`.
+
+An OSS wrong-region error can carry an `Endpoint` element. The SDK parses it
+only as a bare hostname (rejecting schemes, userinfo, ports, paths, queries,
+fragments, percent escapes, and other URL syntax), lowercases it, and exposes it
+as `ServiceError::endpoint`. Redaction runs after that normalization, so a
+reflected credential (including an STS token or one that differs only by case)
+drops the hint instead of appearing in diagnostics. It never follows a redirect
+or routes a request to that endpoint; the caller must rebuild the client
+explicitly after trusting it.
+
 ### Typed, minimal models
 
 Responses expose the fields this workflow needs: ETags with their quotes
@@ -247,13 +322,20 @@ Tests are hermetic:
   dot-segment rejection, `200`-with-`<Error>`, `409 FileAlreadyExists`, unknown
   codes, HEAD-without-body fallback, no redirect following, no retry after a
   mid-flight disconnect, ambiguous statuses for mutations, multipart resume via
-  `ListParts`, and `GetBucketVersioning` blank/`Enabled`/`Suspended`/unknown.
+  `ListParts`, and `GetBucketVersioning` blank/`Enabled`/`Suspended`/unknown;
+- Task 1 browser coverage adds exact signed method/path/query/header checks for
+  `ListBuckets` (service-level `/`), `ListObjectsV2`, `GetObject`, `DeleteObject`,
+  `DeleteMultipleObjects`, `RestoreObject`, and `ListMultipartUploads`; Chinese
+  space-plus-percent key/prefix round trips; URL-encoded plus preservation;
+  empty/truncated pages; streamed full/range/truncated bodies; exact delete body
+  and `Content-MD5`; quiet/verbose/omitted-key delete semantics; restore
+  202/200/409 outcomes; parsed `RestoreInfo`; and the required error documents.
 
 No real credentials, no real OSS endpoint, and no billable request are used.
 
 ## Out of scope
 
 Application policy - queues, SQLite, billing thresholds, lifecycle automation -
-does not belong in this crate. Listing, download, delete, restore, ACL/policy,
-and version addressing are not implemented in v0.1.0; see
-`docs/api-coverage.md`.
+does not belong in this crate. `ListObjects` (V1), `ListObjectVersions`,
+`UploadPartCopy`, `CleanRestoredObject`, version addressing, ACL/policy, and
+other object subresources are not implemented; see `docs/api-coverage.md`.

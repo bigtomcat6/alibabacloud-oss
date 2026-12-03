@@ -36,16 +36,20 @@ mod ops;
 mod signer;
 mod xml;
 
-pub use client::{Client, ClientBuilder, Credentials, UploadBody};
+pub use client::{Client, ClientBuilder, Credentials, ObjectStream, UploadBody};
 pub use encoding::ETag;
 pub use error::{
     Diagnostics, Error, InvalidInput, Operation, OutcomeUnknown, ServiceError, UnknownPhase,
 };
 pub use ops::{
-    AbortMultipartUpload, AbortMultipartUploadResponse, CompleteMultipartUpload,
+    AbortMultipartUpload, AbortMultipartUploadResponse, BucketSummary, CompleteMultipartUpload,
     CompleteMultipartUploadResponse, CompletedPart, CopyObject, CopyObjectResponse,
-    GetBucketVersioningResponse, HeadObject, HeadObjectResponse, InitiateMultipartUpload,
-    InitiateMultipartUploadResponse, ListParts, ListPartsResponse, PartSummary, PutObject,
-    PutObjectResponse, ServerSideEncryption, StorageClass, UploadPart, UploadPartResponse,
-    VersioningStatus,
+    DeleteMultipleObjects, DeleteMultipleObjectsResponse, DeleteObject, DeleteObjectError,
+    DeleteObjectResponse, GetBucketVersioningResponse, GetObject, GetObjectResponse, HeadObject,
+    HeadObjectResponse, InitiateMultipartUpload, InitiateMultipartUploadResponse, ListBuckets,
+    ListBucketsResponse, ListMultipartUploads, ListMultipartUploadsResponse, ListObjectsV2,
+    ListObjectsV2Response, ListParts, ListPartsResponse, MultipartUploadSummary, ObjectSummary,
+    PartSummary, PutObject, PutObjectResponse, RestoreInfo, RestoreObject, RestoreObjectResponse,
+    RestoreOutcome, RestoreState, RestoreTier, ServerSideEncryption, StorageClass, UploadPart,
+    UploadPartResponse, VersioningStatus,
 };
