@@ -34,6 +34,17 @@ impl Node {
             .filter(|text| !text.is_empty())
     }
 
+    /// Element text exactly as it appeared after XML unescaping.
+    ///
+    /// Object keys and pagination cursors use this instead of [`Self::child_text`]
+    /// because leading/trailing whitespace can be part of the value. Numeric,
+    /// boolean, date, and enum scalars are still trimmed.
+    pub(crate) fn child_text_raw(&self, name: &str) -> Option<&str> {
+        self.child(name)
+            .map(|child| child.text.as_str())
+            .filter(|text| !text.is_empty())
+    }
+
     pub(crate) fn children_named<'a>(
         &'a self,
         name: &'a str,
@@ -144,6 +155,7 @@ pub(crate) struct ErrorDocument {
     pub request_id: Option<String>,
     pub host_id: Option<String>,
     pub ec: Option<String>,
+    pub endpoint: Option<String>,
     pub recommend_doc: Option<String>,
 }
 
@@ -159,6 +171,10 @@ pub(crate) fn parse_error(bytes: &[u8]) -> Option<ErrorDocument> {
         request_id: root.child_text("RequestId").map(ToOwned::to_owned),
         host_id: root.child_text("HostId").map(ToOwned::to_owned),
         ec: root.child_text("EC").map(ToOwned::to_owned),
+        endpoint: root
+            .child_text("Endpoint")
+            .or_else(|| root.child_text("EndPoint"))
+            .map(ToOwned::to_owned),
         recommend_doc: root.child_text("RecommendDoc").map(ToOwned::to_owned),
     })
 }
@@ -176,7 +192,10 @@ pub(crate) fn parse_error_tolerant(bytes: &[u8]) -> Option<ErrorDocument> {
         return Some(document);
     }
     let text = std::str::from_utf8(bytes).ok()?;
-    if !text.contains("<Error") {
+    if !starts_with_error_root(text) {
+        // A success document may legitimately contain an `<Error>` child
+        // (DeleteMultipleObjects reports per-key failures this way). Only a
+        // document whose own root is `<Error>` is an error document.
         return None;
     }
     Some(ErrorDocument {
@@ -185,8 +204,34 @@ pub(crate) fn parse_error_tolerant(bytes: &[u8]) -> Option<ErrorDocument> {
         request_id: extract_element(text, "RequestId"),
         host_id: extract_element(text, "HostId"),
         ec: extract_element(text, "EC"),
+        endpoint: extract_element(text, "Endpoint").or_else(|| extract_element(text, "EndPoint")),
         recommend_doc: extract_element(text, "RecommendDoc"),
     })
+}
+
+fn starts_with_error_root(text: &str) -> bool {
+    let mut rest = text.trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix("<?xml") {
+            if let Some(end) = after.find("?>") {
+                rest = after[end + 2..].trim_start();
+                continue;
+            }
+            return false;
+        }
+        if let Some(after) = rest.strip_prefix("<!--") {
+            if let Some(end) = after.find("-->") {
+                rest = after[end + 3..].trim_start();
+                continue;
+            }
+            return false;
+        }
+        return rest.starts_with("<Error")
+            && rest[6..]
+                .chars()
+                .next()
+                .is_some_and(|next| next == '>' || next.is_whitespace());
+    }
 }
 
 fn extract_element(text: &str, name: &str) -> Option<String> {
@@ -224,6 +269,15 @@ mod tests {
     #[test]
     fn rejects_dtd() {
         assert!(parse(br#"<!DOCTYPE foo><foo/>"#).is_err());
+    }
+
+    #[test]
+    fn raw_text_keeps_key_bytes_that_child_text_trims() {
+        let node = parse(b"<R><Key>draft </Key><Trimmed> draft </Trimmed><Empty/></R>").unwrap();
+        assert_eq!(node.child_text_raw("Key"), Some("draft "));
+        assert_eq!(node.child_text("Key"), Some("draft"));
+        assert_eq!(node.child_text_raw("Trimmed"), Some(" draft "));
+        assert_eq!(node.child_text_raw("Empty"), None);
     }
 
     #[test]

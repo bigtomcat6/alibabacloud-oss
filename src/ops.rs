@@ -3,10 +3,13 @@ use std::collections::BTreeMap;
 use reqwest::header::HeaderMap;
 use reqwest::Method;
 
-use crate::client::{decode_unknown, header_string, Client, PreparedRequest, UploadBody};
+use crate::client::{
+    decode_unknown, header_string, Client, ObjectStream, PreparedRequest, UploadBody,
+};
 use crate::encoding::{
-    check_max_parts, check_part_number, check_upload_id, percent_decode, percent_encode,
-    validate_bucket, validate_key, ETag,
+    base64_encode, check_bucket_marker, check_delete_keys, check_key_marker, check_max_keys,
+    check_max_parts, check_part_number, check_prefix, check_restore_days, check_upload_id, md5,
+    percent_decode, percent_encode, validate_bucket, validate_key, ETag,
 };
 use crate::error::{Diagnostics, Error, Operation};
 use crate::xml;
@@ -119,6 +122,336 @@ pub enum VersioningStatus {
     Unknown,
 }
 
+/// Parsed restore state of an archival object.
+///
+/// The wire form is the `x-oss-restore` header on `HeadObject` and the
+/// `Contents.RestoreInfo` element on `ListObjectsV2`. Both use the same
+/// `ongoing-request="true"` / `ongoing-request="false", expiry-date="..."`
+/// shape documented by OSS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreState {
+    /// A restore job is still running; the object is not readable yet.
+    InProgress,
+    /// The restore completed and the object is readable until `expiry`.
+    Restored,
+    /// The value did not match the documented shape.
+    Unknown,
+}
+
+/// Parsed restore information, with the exact wire text retained.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreInfo {
+    pub state: RestoreState,
+    /// `expiry-date` from the wire value when it is a well-formed HTTP date.
+    /// Missing or malformed values leave `state` as [`RestoreState::Unknown`].
+    pub expiry: Option<String>,
+    /// The exact header or XML text this was parsed from.
+    pub raw: String,
+}
+
+/// One bucket returned by `ListBuckets`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BucketSummary {
+    pub name: String,
+    /// Alibaba Cloud region ID from `Region`, for example `cn-hangzhou`.
+    pub region: Option<String>,
+    /// OSS location ID from `Location`, for example `oss-cn-hangzhou`.
+    pub location: Option<String>,
+    pub creation_date: Option<String>,
+    pub storage_class: Option<StorageClass>,
+    /// The bucket's public extranet endpoint, when OSS reports one.
+    pub extranet_endpoint: Option<String>,
+}
+
+/// Response of a successful `ListBuckets`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListBucketsResponse {
+    pub owner_id: Option<String>,
+    pub owner_display_name: Option<String>,
+    pub prefix: Option<String>,
+    pub marker: Option<String>,
+    pub max_keys: u32,
+    pub is_truncated: bool,
+    pub next_marker: Option<String>,
+    pub buckets: Vec<BucketSummary>,
+    pub diagnostics: Diagnostics,
+}
+
+/// One object entry returned by `ListObjectsV2`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectSummary {
+    pub key: String,
+    pub last_modified: Option<String>,
+    pub etag: Option<ETag>,
+    pub size: Option<u64>,
+    pub storage_class: Option<StorageClass>,
+    /// `Contents.RestoreInfo`, present for archival objects that have a restore
+    /// request.
+    pub restore_info: Option<RestoreInfo>,
+}
+
+/// Response of a successful `ListObjectsV2`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListObjectsV2Response {
+    pub bucket: String,
+    pub prefix: Option<String>,
+    pub delimiter: Option<String>,
+    pub start_after: Option<String>,
+    /// The continuation token that was sent, echoed by OSS.
+    pub continuation_token: Option<String>,
+    /// Cursor for the next page when `is_truncated` is true.
+    pub next_continuation_token: Option<String>,
+    pub max_keys: u32,
+    pub key_count: Option<u32>,
+    pub is_truncated: bool,
+    /// Objects in the order OSS returned them.
+    pub objects: Vec<ObjectSummary>,
+    pub common_prefixes: Vec<String>,
+    pub diagnostics: Diagnostics,
+}
+
+impl ListObjectsV2Response {
+    /// Whether another page can be requested with
+    /// [`next_continuation_token`](Self::next_continuation_token).
+    pub fn has_more(&self) -> bool {
+        self.is_truncated
+    }
+}
+
+/// Response of a successful `GetObject` headers, with a streaming body.
+#[derive(Debug)]
+pub struct GetObjectResponse {
+    /// The response HTTP status: `200` for a full read, `206` for a range.
+    pub http_status: u16,
+    /// The response body length: the full object size or the selected range
+    /// length. The stream verifies the received byte count against this value.
+    pub content_length: Option<u64>,
+    /// Byte range actually returned, for example `bytes 0-4/1024`.
+    pub content_range: Option<String>,
+    pub content_type: Option<String>,
+    pub etag: Option<ETag>,
+    pub last_modified: Option<String>,
+    pub storage_class: Option<StorageClass>,
+    /// Decimal CRC64 of the **full** object when OSS supplies it. Range
+    /// responses may omit it, and the SDK does not recompute or verify CRC64
+    /// locally.
+    pub crc64: Option<u64>,
+    pub version_id: Option<String>,
+    pub accept_ranges: Option<String>,
+    pub server_side_encryption: Option<ServerSideEncryption>,
+    pub diagnostics: Diagnostics,
+    /// Object bytes as they arrive. See [`ObjectStream`](crate::ObjectStream).
+    pub body: ObjectStream,
+}
+
+/// Response of a successful `DeleteObject`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeleteObjectResponse {
+    pub bucket: String,
+    pub key: String,
+    pub version_id: Option<String>,
+    /// True when OSS reports that a delete marker was created or removed.
+    pub delete_marker: Option<bool>,
+    pub diagnostics: Diagnostics,
+}
+
+/// One per-key failure reported by `DeleteMultipleObjects`.
+///
+/// OSS's documented verbose response omits failed keys entirely rather than
+/// returning an `Error` element. This model accepts the element when a
+/// compatible service supplies it; its absence never proves success.
+///
+/// `key` is the exact decoded key needed for reconciliation. `code` and
+/// `message` are service-controlled diagnostics and are scrubbed of reflected
+/// request credentials (including an STS token) before they are retained.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeleteObjectError {
+    pub key: String,
+    pub code: String,
+    pub message: Option<String>,
+}
+
+/// Response of `DeleteMultipleObjects`.
+///
+/// This response never infers success for a key that OSS did not explicitly
+/// confirm. In verbose mode `deleted` lists only keys OSS says it deleted;
+/// compare it with the requested keys to find any omitted key. In quiet mode
+/// OSS returns no body, so `deleted` is empty and the successful HTTP request
+/// confirms only that the batch was accepted, not per-key success.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeleteMultipleObjectsResponse {
+    /// Whether the request asked for quiet mode.
+    pub quiet: bool,
+    /// Keys OSS explicitly confirmed as deleted.
+    pub deleted: Vec<String>,
+    /// Per-key failures when a service supplies them. OSS's documented
+    /// response omits failed keys instead; omitted keys are not successes.
+    pub errors: Vec<DeleteObjectError>,
+    pub diagnostics: Diagnostics,
+}
+
+/// Restore priority for Cold Archive and Deep Cold Archive objects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreTier {
+    Expedited,
+    Standard,
+    Bulk,
+}
+
+impl RestoreTier {
+    /// The wire value sent in `JobParameters.Tier`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Expedited => "Expedited",
+            Self::Standard => "Standard",
+            Self::Bulk => "Bulk",
+        }
+    }
+}
+
+/// Explicit result of a `RestoreObject` request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    /// HTTP 202: a new restore job was accepted.
+    Started,
+    /// HTTP 200: the object was already restored (the request may extend it).
+    AlreadyRestored,
+    /// HTTP 409 `RestoreAlreadyInProgress`: a restore job is already running.
+    InProgress,
+}
+
+/// Response of `RestoreObject`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreObjectResponse {
+    pub bucket: String,
+    pub key: String,
+    pub outcome: RestoreOutcome,
+    /// Tier reported by `x-oss-object-restore-priority`, when present.
+    pub priority: Option<RestoreTier>,
+    pub version_id: Option<String>,
+    pub diagnostics: Diagnostics,
+}
+
+/// One in-progress multipart upload returned by `ListMultipartUploads`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultipartUploadSummary {
+    pub key: String,
+    pub upload_id: String,
+    pub initiated: Option<String>,
+    pub storage_class: Option<StorageClass>,
+}
+
+/// Response of a successful `ListMultipartUploads`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListMultipartUploadsResponse {
+    pub bucket: String,
+    pub prefix: Option<String>,
+    pub delimiter: Option<String>,
+    pub key_marker: Option<String>,
+    pub upload_id_marker: Option<String>,
+    /// Cursor for the next page when `is_truncated` is true.
+    pub next_key_marker: Option<String>,
+    /// The second half of the cursor; send both together.
+    pub next_upload_id_marker: Option<String>,
+    pub max_uploads: u32,
+    pub is_truncated: bool,
+    pub uploads: Vec<MultipartUploadSummary>,
+    pub common_prefixes: Vec<String>,
+    pub diagnostics: Diagnostics,
+}
+
+impl ListMultipartUploadsResponse {
+    /// Whether another page can be requested using both cursor fields.
+    pub fn has_more(&self) -> bool {
+        self.is_truncated
+    }
+}
+
+fn parse_restore_info(value: &str) -> RestoreInfo {
+    let (state, expiry) = parse_restore_fields(value).unwrap_or((RestoreState::Unknown, None));
+    RestoreInfo {
+        state,
+        expiry: expiry.map(ToOwned::to_owned),
+        raw: value.to_owned(),
+    }
+}
+
+fn parse_restore_fields(mut fields: &str) -> Option<(RestoreState, Option<&str>)> {
+    let mut ongoing = None;
+    let mut expiry = None;
+    loop {
+        let (name, rest) = fields.split_once('=')?;
+        let name = name.trim();
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return None;
+        }
+        let rest = rest.trim_start();
+        let (value, next) = if let Some(quoted) = rest.strip_prefix('"') {
+            // A quoted HTTP date includes a comma that is not a field separator.
+            let (value, next) = quoted.split_once('"')?;
+            (value, next.trim_start())
+        } else {
+            let (unquoted, next) = rest.split_at(rest.find(',').unwrap_or(rest.len()));
+            let value = unquoted.trim_end();
+            if value.is_empty() || value.contains(['"', '=']) || value.contains(char::is_whitespace)
+            {
+                return None;
+            }
+            (value, next)
+        };
+
+        if name.eq_ignore_ascii_case("ongoing-request") {
+            if ongoing.is_some() {
+                return None;
+            }
+            ongoing = Some(parse_restore_bool(value)?);
+        } else if name.eq_ignore_ascii_case("expiry-date") {
+            if expiry.is_some() || !valid_restore_expiry(value) {
+                return None;
+            }
+            expiry = Some(value);
+        }
+
+        if next.is_empty() {
+            break;
+        }
+        fields = next.strip_prefix(',')?;
+    }
+    match ongoing? {
+        true => Some((RestoreState::InProgress, None)),
+        // Callers must not treat an archive as readable without a valid expiry.
+        false => Some((RestoreState::Restored, Some(expiry?))),
+    }
+}
+
+/// OSS documents `expiry-date` as an RFC 1123 HTTP date in GMT.
+fn valid_restore_expiry(value: &str) -> bool {
+    !value.is_empty() && value.ends_with(" GMT") && httpdate::parse_http_date(value).is_ok()
+}
+
+fn parse_restore_bool(value: &str) -> Option<bool> {
+    if value.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if value.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn parse_restore_tier(value: &str) -> Option<RestoreTier> {
+    match value.trim() {
+        "Expedited" => Some(RestoreTier::Expedited),
+        "Standard" => Some(RestoreTier::Standard),
+        "Bulk" => Some(RestoreTier::Bulk),
+        _ => None,
+    }
+}
+
 /// Response of a successful `PutObject`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PutObjectResponse {
@@ -148,7 +481,11 @@ pub struct HeadObjectResponse {
     pub version_id: Option<String>,
     pub server_side_encryption: Option<ServerSideEncryption>,
     pub server_side_data_encryption: Option<String>,
+    /// Raw `x-oss-restore` value, retained for compatibility.
     pub restore: Option<String>,
+    /// Parsed `x-oss-restore` state, when the value matches the documented
+    /// shape. Check this before attempting a read of an archival object.
+    pub restore_info: Option<RestoreInfo>,
     pub transition_time: Option<String>,
     pub diagnostics: Diagnostics,
 }
@@ -532,6 +869,100 @@ impl Client {
             diagnostics,
         })
     }
+
+    /// List buckets owned by the caller with prefix/marker pagination.
+    ///
+    /// This is a service-level request signed for the root path `/`; it does
+    /// not target a bucket.
+    pub fn list_buckets(&self) -> ListBuckets<'_> {
+        ListBuckets {
+            client: self,
+            prefix: None,
+            marker: None,
+            max_keys: 100,
+        }
+    }
+
+    /// List objects in a bucket with V2 continuation-token pagination.
+    pub fn list_objects_v2<'a>(&'a self, bucket: &'a str) -> ListObjectsV2<'a> {
+        ListObjectsV2 {
+            client: self,
+            bucket,
+            prefix: None,
+            delimiter: None,
+            continuation_token: None,
+            start_after: None,
+            max_keys: 100,
+        }
+    }
+
+    /// Download an object as a stream.
+    ///
+    /// The success body is never buffered or parsed as XML. Error responses
+    /// are read and classified normally.
+    pub fn get_object<'a>(&'a self, bucket: &'a str, key: &'a str) -> GetObject<'a> {
+        GetObject {
+            client: self,
+            bucket,
+            key,
+            range: None,
+            if_match: None,
+        }
+    }
+
+    /// Delete one object.
+    pub fn delete_object<'a>(&'a self, bucket: &'a str, key: &'a str) -> DeleteObject<'a> {
+        DeleteObject {
+            client: self,
+            bucket,
+            key,
+        }
+    }
+
+    /// Delete up to 1000 objects in one request.
+    ///
+    /// The caller must not treat a key omitted from the response as deleted;
+    /// see [`DeleteMultipleObjectsResponse`].
+    pub fn delete_multiple_objects<'a>(
+        &'a self,
+        bucket: &'a str,
+        keys: Vec<String>,
+    ) -> DeleteMultipleObjects<'a> {
+        DeleteMultipleObjects {
+            client: self,
+            bucket,
+            keys,
+            quiet: false,
+        }
+    }
+
+    /// Restore an Archive, Cold Archive, or Deep Cold Archive object.
+    ///
+    /// [`RestoreObject::days`] is required. Class-specific day limits (Archive
+    /// 1-7, Cold/Deep Cold Archive 1-365) and tier validity are application
+    /// policy and are deliberately left to the caller; this SDK validates only
+    /// the documented 1-365 union.
+    pub fn restore_object<'a>(&'a self, bucket: &'a str, key: &'a str) -> RestoreObject<'a> {
+        RestoreObject {
+            client: self,
+            bucket,
+            key,
+            days: None,
+            tier: None,
+        }
+    }
+
+    /// List in-progress multipart uploads in a bucket.
+    pub fn list_multipart_uploads<'a>(&'a self, bucket: &'a str) -> ListMultipartUploads<'a> {
+        ListMultipartUploads {
+            client: self,
+            bucket,
+            prefix: None,
+            key_marker: None,
+            upload_id_marker: None,
+            max_uploads: 1000,
+        }
+    }
 }
 
 /// Builder for [`Client::put_object`].
@@ -664,6 +1095,9 @@ impl<'a> HeadObject<'a> {
                 "x-oss-server-side-data-encryption",
             ),
             restore: header_string(headers, "x-oss-restore"),
+            restore_info: header_string(headers, "x-oss-restore")
+                .as_deref()
+                .map(parse_restore_info),
             transition_time: header_string(headers, "x-oss-transition-time"),
             diagnostics: success.diagnostics,
         })
@@ -879,8 +1313,8 @@ impl<'a> InitiateMultipartUpload<'a> {
                 "unexpected InitiateMultipartUpload response document",
             ));
         }
-        let key = match root.child_text("Key") {
-            Some(key) => decode_key_if_encoded(
+        let key = match root.child_text_raw("Key") {
+            Some(key) => decode_url_if_encoded(
                 Operation::InitiateMultipartUpload,
                 reqwest::StatusCode::OK,
                 &root,
@@ -889,19 +1323,18 @@ impl<'a> InitiateMultipartUpload<'a> {
             )?,
             None => self.key.to_owned(),
         };
-        let upload_id = root.child_text("UploadId").unwrap_or_default().to_owned();
-        if upload_id.is_empty() {
+        let Some(upload_id) = root.child_text("UploadId") else {
             return Err(decode_unknown(
                 Operation::InitiateMultipartUpload,
                 Some(reqwest::StatusCode::OK),
                 success.diagnostics.clone(),
                 "InitiateMultipartUpload response has no UploadId",
             ));
-        }
+        };
         Ok(InitiateMultipartUploadResponse {
             bucket: root.child_text("Bucket").unwrap_or(self.bucket).to_owned(),
             key,
-            upload_id,
+            upload_id: upload_id.to_owned(),
             server_side_encryption: parse_encryption(headers),
             diagnostics: success.diagnostics,
         })
@@ -1024,8 +1457,8 @@ impl<'a> ListParts<'a> {
                 "unexpected ListParts response document",
             ));
         }
-        let key = match root.child_text("Key") {
-            Some(key) => decode_key_if_encoded(
+        let key = match root.child_text_raw("Key") {
+            Some(key) => decode_url_if_encoded(
                 Operation::ListParts,
                 reqwest::StatusCode::OK,
                 &root,
@@ -1168,17 +1601,14 @@ impl<'a> CompleteMultipartUpload<'a> {
             ));
         }
         let bucket = root
-            .child("Bucket")
-            .map(|node| node.text.as_str())
+            .child_text("Bucket")
             .filter(|bucket| !bucket.trim().is_empty())
             .ok_or_else(|| decode_error("CompleteMultipartUpload response has no Bucket"))?;
         // Do not trim a literal Key: spaces can be part of the object name.
         let key = root
-            .child("Key")
-            .map(|node| node.text.as_str())
-            .filter(|key| !key.is_empty())
+            .child_text_raw("Key")
             .ok_or_else(|| decode_error("CompleteMultipartUpload response has no Key"))?;
-        let key = decode_key_if_encoded(
+        let key = decode_url_if_encoded(
             Operation::CompleteMultipartUpload,
             success.status,
             &root,
@@ -1234,6 +1664,893 @@ impl<'a> AbortMultipartUpload<'a> {
             diagnostics: success.diagnostics,
         })
     }
+}
+
+/// Builder for [`Client::list_buckets`].
+#[must_use = "call .send().await to list buckets"]
+pub struct ListBuckets<'a> {
+    client: &'a Client,
+    prefix: Option<String>,
+    marker: Option<String>,
+    max_keys: u32,
+}
+
+impl<'a> ListBuckets<'a> {
+    /// Only return buckets whose names start with `prefix`.
+    pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = Some(prefix.into());
+        self
+    }
+
+    /// Continue after a bucket name from a previous page.
+    pub fn marker(mut self, marker: impl Into<String>) -> Self {
+        self.marker = Some(marker.into());
+        self
+    }
+
+    /// Set `max-keys` (1..=1000; default 100).
+    pub fn max_keys(mut self, max_keys: u32) -> Self {
+        self.max_keys = max_keys;
+        self
+    }
+
+    /// Send the request. The SDK never retries.
+    pub async fn send(self) -> Result<ListBucketsResponse, Error> {
+        if let Some(prefix) = &self.prefix {
+            check_prefix(prefix)
+                .map_err(|message| Error::invalid(Some(Operation::ListBuckets), message))?;
+        }
+        if let Some(marker) = &self.marker {
+            check_bucket_marker(marker)
+                .map_err(|message| Error::invalid(Some(Operation::ListBuckets), message))?;
+        }
+        check_max_keys(self.max_keys)
+            .map_err(|message| Error::invalid(Some(Operation::ListBuckets), message))?;
+        let mut request = PreparedRequest::new_service(Operation::ListBuckets, Method::GET);
+        request.query("max-keys", Some(self.max_keys.to_string()));
+        if let Some(prefix) = &self.prefix {
+            if !prefix.is_empty() {
+                request.query("prefix", Some(prefix.clone()));
+            }
+        }
+        if let Some(marker) = &self.marker {
+            request.query("marker", Some(marker.clone()));
+        }
+        let success = self.client.execute(request).await?;
+        let diagnostics = success.diagnostics.clone();
+        let root = xml::parse(&success.body).map_err(|error| {
+            decode_unknown(
+                Operation::ListBuckets,
+                Some(reqwest::StatusCode::OK),
+                diagnostics.clone(),
+                error.message(),
+            )
+        })?;
+        if root.name != "ListAllMyBucketsResult" {
+            return Err(decode_unknown(
+                Operation::ListBuckets,
+                Some(reqwest::StatusCode::OK),
+                diagnostics,
+                "unexpected ListBuckets response document",
+            ));
+        }
+        let owner = root.child("Owner");
+        let mut buckets = Vec::new();
+        if let Some(list) = root.child("Buckets") {
+            for bucket in list.children_named("Bucket") {
+                let Some(name) = bucket.child_text("Name") else {
+                    return Err(decode_unknown(
+                        Operation::ListBuckets,
+                        Some(reqwest::StatusCode::OK),
+                        success.diagnostics.clone(),
+                        "ListBuckets returned a bucket without a name",
+                    ));
+                };
+                buckets.push(BucketSummary {
+                    name: name.to_owned(),
+                    region: bucket.child_text("Region").map(ToOwned::to_owned),
+                    location: bucket.child_text("Location").map(ToOwned::to_owned),
+                    creation_date: bucket.child_text("CreationDate").map(ToOwned::to_owned),
+                    storage_class: bucket.child_text("StorageClass").map(StorageClass::parse),
+                    extranet_endpoint: bucket.child_text("ExtranetEndpoint").map(ToOwned::to_owned),
+                });
+            }
+        }
+        Ok(ListBucketsResponse {
+            owner_id: owner
+                .and_then(|owner| owner.child_text("ID"))
+                .map(ToOwned::to_owned),
+            owner_display_name: owner
+                .and_then(|owner| owner.child_text("DisplayName"))
+                .map(ToOwned::to_owned),
+            prefix: decode_optional_if_encoded(
+                Operation::ListBuckets,
+                &root,
+                root.child_text_raw("Prefix"),
+                success.diagnostics.clone(),
+            )?,
+            marker: decode_optional_if_encoded(
+                Operation::ListBuckets,
+                &root,
+                root.child_text_raw("Marker"),
+                success.diagnostics.clone(),
+            )?,
+            max_keys: root
+                .child_text("MaxKeys")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(self.max_keys),
+            is_truncated: root
+                .child_text("IsTruncated")
+                .is_some_and(|value| value.eq_ignore_ascii_case("true")),
+            next_marker: decode_optional_if_encoded(
+                Operation::ListBuckets,
+                &root,
+                root.child_text_raw("NextMarker"),
+                success.diagnostics.clone(),
+            )?,
+            buckets,
+            diagnostics: success.diagnostics,
+        })
+    }
+}
+
+/// Builder for [`Client::list_objects_v2`].
+#[must_use = "call .send().await to list objects"]
+pub struct ListObjectsV2<'a> {
+    client: &'a Client,
+    bucket: &'a str,
+    prefix: Option<String>,
+    delimiter: Option<String>,
+    continuation_token: Option<String>,
+    start_after: Option<String>,
+    max_keys: u32,
+}
+
+impl<'a> ListObjectsV2<'a> {
+    /// Only return keys that start with `prefix`.
+    pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = Some(prefix.into());
+        self
+    }
+
+    /// Group keys that share this delimiter, for example `/`.
+    pub fn delimiter(mut self, delimiter: impl Into<String>) -> Self {
+        self.delimiter = Some(delimiter.into());
+        self
+    }
+
+    /// Continue from a `NextContinuationToken` of a previous page.
+    pub fn token(mut self, token: impl Into<String>) -> Self {
+        self.continuation_token = Some(token.into());
+        self
+    }
+
+    /// Start listing after this key (ignored when a token is set).
+    pub fn start_after(mut self, key: impl Into<String>) -> Self {
+        self.start_after = Some(key.into());
+        self
+    }
+
+    /// Set `max-keys` (1..=1000; default 100).
+    pub fn max_keys(mut self, max_keys: u32) -> Self {
+        self.max_keys = max_keys;
+        self
+    }
+
+    /// Send the request. The SDK never retries.
+    pub async fn send(self) -> Result<ListObjectsV2Response, Error> {
+        validate_bucket(Operation::ListObjectsV2, self.bucket)?;
+        if let Some(prefix) = &self.prefix {
+            check_prefix(prefix)
+                .map_err(|message| Error::invalid(Some(Operation::ListObjectsV2), message))?;
+        }
+        if let Some(delimiter) = &self.delimiter {
+            check_delimiter(delimiter)
+                .map_err(|message| Error::invalid(Some(Operation::ListObjectsV2), message))?;
+        }
+        if let Some(token) = &self.continuation_token {
+            check_token(token)
+                .map_err(|message| Error::invalid(Some(Operation::ListObjectsV2), message))?;
+        }
+        if let Some(start_after) = &self.start_after {
+            validate_key(Operation::ListObjectsV2, start_after)?;
+        }
+        check_max_keys(self.max_keys)
+            .map_err(|message| Error::invalid(Some(Operation::ListObjectsV2), message))?;
+        let mut request =
+            PreparedRequest::new(Operation::ListObjectsV2, Method::GET, self.bucket, None);
+        request.query("list-type", Some("2".to_owned()));
+        request.query("encoding-type", Some("url".to_owned()));
+        request.query("max-keys", Some(self.max_keys.to_string()));
+        if let Some(prefix) = &self.prefix {
+            if !prefix.is_empty() {
+                request.query("prefix", Some(prefix.clone()));
+            }
+        }
+        if let Some(delimiter) = &self.delimiter {
+            request.query("delimiter", Some(delimiter.clone()));
+        }
+        if let Some(token) = &self.continuation_token {
+            request.query("continuation-token", Some(token.clone()));
+        }
+        if let Some(start_after) = &self.start_after {
+            request.query("start-after", Some(start_after.clone()));
+        }
+        let success = self.client.execute(request).await?;
+        let diagnostics = success.diagnostics.clone();
+        let root = xml::parse(&success.body).map_err(|error| {
+            decode_unknown(
+                Operation::ListObjectsV2,
+                Some(reqwest::StatusCode::OK),
+                diagnostics.clone(),
+                error.message(),
+            )
+        })?;
+        if root.name != "ListBucketResult" {
+            return Err(decode_unknown(
+                Operation::ListObjectsV2,
+                Some(reqwest::StatusCode::OK),
+                diagnostics,
+                "unexpected ListObjectsV2 response document",
+            ));
+        }
+        let mut objects = Vec::new();
+        for contents in root.children_named("Contents") {
+            let Some(key) = contents.child_text_raw("Key") else {
+                return Err(decode_unknown(
+                    Operation::ListObjectsV2,
+                    Some(reqwest::StatusCode::OK),
+                    success.diagnostics.clone(),
+                    "ListObjectsV2 returned an object without a Key",
+                ));
+            };
+            let key = decode_url_if_encoded(
+                Operation::ListObjectsV2,
+                reqwest::StatusCode::OK,
+                &root,
+                key,
+                success.diagnostics.clone(),
+            )?;
+            objects.push(ObjectSummary {
+                key,
+                last_modified: contents.child_text("LastModified").map(ToOwned::to_owned),
+                etag: contents
+                    .child_text("ETag")
+                    .and_then(|value| ETag::parse(value).ok()),
+                size: contents.child_text("Size").and_then(parse_u64),
+                storage_class: contents.child_text("StorageClass").map(StorageClass::parse),
+                restore_info: contents.child_text("RestoreInfo").map(parse_restore_info),
+            });
+        }
+        let mut common_prefixes = Vec::new();
+        for common in root.children_named("CommonPrefixes") {
+            if let Some(prefix) = common.child_text_raw("Prefix") {
+                common_prefixes.push(decode_url_if_encoded(
+                    Operation::ListObjectsV2,
+                    reqwest::StatusCode::OK,
+                    &root,
+                    prefix,
+                    success.diagnostics.clone(),
+                )?);
+            }
+        }
+        Ok(ListObjectsV2Response {
+            bucket: root
+                .child_text("Name")
+                .or_else(|| root.child_text("Bucket"))
+                .unwrap_or(self.bucket)
+                .to_owned(),
+            prefix: decode_optional_if_encoded(
+                Operation::ListObjectsV2,
+                &root,
+                root.child_text_raw("Prefix"),
+                success.diagnostics.clone(),
+            )?,
+            delimiter: decode_optional_if_encoded(
+                Operation::ListObjectsV2,
+                &root,
+                root.child_text_raw("Delimiter"),
+                success.diagnostics.clone(),
+            )?,
+            start_after: decode_optional_if_encoded(
+                Operation::ListObjectsV2,
+                &root,
+                root.child_text_raw("StartAfter"),
+                success.diagnostics.clone(),
+            )?,
+            continuation_token: root
+                .child_text_raw("ContinuationToken")
+                .map(ToOwned::to_owned),
+            next_continuation_token: decode_optional_if_encoded(
+                Operation::ListObjectsV2,
+                &root,
+                root.child_text_raw("NextContinuationToken"),
+                success.diagnostics.clone(),
+            )?,
+            max_keys: root
+                .child_text("MaxKeys")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(self.max_keys),
+            key_count: root
+                .child_text("KeyCount")
+                .and_then(|value| value.parse().ok()),
+            is_truncated: root
+                .child_text("IsTruncated")
+                .is_some_and(|value| value.eq_ignore_ascii_case("true")),
+            objects,
+            common_prefixes,
+            diagnostics: success.diagnostics,
+        })
+    }
+}
+
+/// Builder for [`Client::get_object`].
+#[must_use = "call .send().await to download the object"]
+pub struct GetObject<'a> {
+    client: &'a Client,
+    bucket: &'a str,
+    key: &'a str,
+    range: Option<(u64, Option<u64>)>,
+    if_match: Option<ETag>,
+}
+
+impl<'a> GetObject<'a> {
+    /// Request `bytes=start-end` (inclusive) or `bytes=start-` when `end` is
+    /// `None`.
+    pub fn range(mut self, start: u64, end: Option<u64>) -> Self {
+        self.range = Some((start, end));
+        self
+    }
+
+    /// Only succeed when the current ETag matches.
+    pub fn if_match(mut self, etag: ETag) -> Self {
+        self.if_match = Some(etag);
+        self
+    }
+
+    /// Send the request. The SDK never retries.
+    pub async fn send(self) -> Result<GetObjectResponse, Error> {
+        validate_bucket(Operation::GetObject, self.bucket)?;
+        validate_key(Operation::GetObject, self.key)?;
+        if let Some((start, Some(end))) = self.range {
+            if end < start {
+                return Err(Error::invalid(
+                    Some(Operation::GetObject),
+                    "range end must not be smaller than its start",
+                ));
+            }
+        }
+        if let Some(etag) = &self.if_match {
+            if !etag.is_wire_safe() {
+                return Err(Error::invalid(
+                    Some(Operation::GetObject),
+                    "if-match ETag must be non-empty and free of control characters",
+                ));
+            }
+        }
+        let mut request = PreparedRequest::new(
+            Operation::GetObject,
+            Method::GET,
+            self.bucket,
+            Some(self.key),
+        );
+        if let Some((start, end)) = self.range {
+            let value = match end {
+                Some(end) => format!("bytes={start}-{end}"),
+                None => format!("bytes={start}-"),
+            };
+            request.header("range", value);
+            request.additional_headers.push("range".to_owned());
+        }
+        if let Some(etag) = &self.if_match {
+            request.header("if-match", etag.as_str());
+            request.additional_headers.push("if-match".to_owned());
+        }
+        let success = self.client.execute_stream(request).await?;
+        let headers = &success.headers;
+        let content_length = header_string(headers, "content-length")
+            .as_deref()
+            .and_then(parse_u64);
+        Ok(GetObjectResponse {
+            http_status: success.status.as_u16(),
+            content_length,
+            content_range: header_string(headers, "content-range"),
+            content_type: header_string(headers, "content-type"),
+            etag: parse_etag(header_string(headers, "etag").as_deref()),
+            last_modified: header_string(headers, "last-modified"),
+            storage_class: header_string(headers, "x-oss-storage-class")
+                .as_deref()
+                .map(StorageClass::parse),
+            crc64: header_string(headers, "x-oss-hash-crc64ecma")
+                .as_deref()
+                .and_then(parse_u64),
+            version_id: header_string(headers, "x-oss-version-id"),
+            accept_ranges: header_string(headers, "accept-ranges"),
+            server_side_encryption: parse_encryption(headers),
+            diagnostics: success.diagnostics.clone(),
+            body: crate::client::ObjectStream::new(
+                success.body,
+                success.diagnostics,
+                content_length,
+            ),
+        })
+    }
+}
+
+/// Builder for [`Client::delete_object`].
+#[must_use = "call .send().await to delete the object"]
+pub struct DeleteObject<'a> {
+    client: &'a Client,
+    bucket: &'a str,
+    key: &'a str,
+}
+
+impl<'a> DeleteObject<'a> {
+    /// Send the request. The SDK never retries.
+    pub async fn send(self) -> Result<DeleteObjectResponse, Error> {
+        validate_bucket(Operation::DeleteObject, self.bucket)?;
+        validate_key(Operation::DeleteObject, self.key)?;
+        let mut request = PreparedRequest::new(
+            Operation::DeleteObject,
+            Method::DELETE,
+            self.bucket,
+            Some(self.key),
+        );
+        request.empty_success_body = true;
+        let success = self.client.execute(request).await?;
+        let headers = &success.headers;
+        Ok(DeleteObjectResponse {
+            bucket: self.bucket.to_owned(),
+            key: self.key.to_owned(),
+            version_id: header_string(headers, "x-oss-version-id"),
+            delete_marker: header_string(headers, "x-oss-delete-marker")
+                .as_deref()
+                .map(|value| value.eq_ignore_ascii_case("true")),
+            diagnostics: success.diagnostics,
+        })
+    }
+}
+
+/// Builder for [`Client::delete_multiple_objects`].
+#[must_use = "call .send().await to delete the objects"]
+pub struct DeleteMultipleObjects<'a> {
+    client: &'a Client,
+    bucket: &'a str,
+    keys: Vec<String>,
+    quiet: bool,
+}
+
+impl<'a> DeleteMultipleObjects<'a> {
+    /// Ask for quiet mode: OSS returns an empty body. The successful request
+    /// then confirms only that the batch was accepted.
+    pub fn quiet(mut self, quiet: bool) -> Self {
+        self.quiet = quiet;
+        self
+    }
+
+    /// Send the request. The SDK never retries.
+    pub async fn send(self) -> Result<DeleteMultipleObjectsResponse, Error> {
+        validate_bucket(Operation::DeleteMultipleObjects, self.bucket)?;
+        check_delete_keys(self.keys.len())
+            .map_err(|message| Error::invalid(Some(Operation::DeleteMultipleObjects), message))?;
+        for key in &self.keys {
+            validate_key(Operation::DeleteMultipleObjects, key)?;
+        }
+        let body = delete_multiple_body(&self.keys, self.quiet);
+        let mut request = PreparedRequest::new(
+            Operation::DeleteMultipleObjects,
+            Method::POST,
+            self.bucket,
+            None,
+        );
+        request.query("delete", None);
+        // OSS verifies this exact digest against the exact body bytes.
+        request.header("content-md5", base64_encode(&md5(&body)));
+        request.header("content-type", "application/xml");
+        request.body(UploadBody::bytes(body));
+        let success = self.client.execute(request).await?;
+        if success.body.is_empty() {
+            if self.quiet {
+                return Ok(DeleteMultipleObjectsResponse {
+                    quiet: true,
+                    deleted: Vec::new(),
+                    errors: Vec::new(),
+                    diagnostics: success.diagnostics,
+                });
+            }
+            return Err(decode_unknown(
+                Operation::DeleteMultipleObjects,
+                Some(success.status),
+                success.diagnostics,
+                "DeleteMultipleObjects returned no verbose result body",
+            ));
+        }
+        let diagnostics = success.diagnostics.clone();
+        let root = xml::parse(&success.body).map_err(|error| {
+            decode_unknown(
+                Operation::DeleteMultipleObjects,
+                Some(success.status),
+                diagnostics.clone(),
+                error.message(),
+            )
+        })?;
+        if root.name != "DeleteResult" {
+            return Err(decode_unknown(
+                Operation::DeleteMultipleObjects,
+                Some(success.status),
+                diagnostics,
+                "unexpected DeleteMultipleObjects response document",
+            ));
+        }
+        let mut deleted = Vec::new();
+        for item in root.children_named("Deleted") {
+            if let Some(key) = item.child_text_raw("Key") {
+                deleted.push(decode_url_if_encoded(
+                    Operation::DeleteMultipleObjects,
+                    success.status,
+                    &root,
+                    key,
+                    success.diagnostics.clone(),
+                )?);
+            }
+        }
+        let mut errors = Vec::new();
+        for item in root.children_named("Error") {
+            let Some(key) = item.child_text_raw("Key") else {
+                continue;
+            };
+            let Some(code) = item.child_text("Code") else {
+                continue;
+            };
+            errors.push(DeleteObjectError {
+                // The key identifies what needs reconciliation; it is the exact
+                // decoded value, never a redacted one.
+                key: decode_url_if_encoded(
+                    Operation::DeleteMultipleObjects,
+                    success.status,
+                    &root,
+                    key,
+                    success.diagnostics.clone(),
+                )?,
+                // Code and Message are service-controlled diagnostics and may
+                // echo request credentials; scrub them with this request's
+                // redactor (AccessKey id/secret, STS token, Authorization).
+                code: success.scrub(code).unwrap_or_default(),
+                message: success.scrub_opt(item.child_text_raw("Message").map(ToOwned::to_owned)),
+            });
+        }
+        Ok(DeleteMultipleObjectsResponse {
+            quiet: self.quiet,
+            deleted,
+            errors,
+            diagnostics: success.diagnostics,
+        })
+    }
+}
+
+/// Builder for [`Client::restore_object`].
+#[must_use = "call .send().await to submit the restore request"]
+pub struct RestoreObject<'a> {
+    client: &'a Client,
+    bucket: &'a str,
+    key: &'a str,
+    days: Option<u32>,
+    tier: Option<RestoreTier>,
+}
+
+impl<'a> RestoreObject<'a> {
+    /// Set the restore duration in days (1..=365).
+    ///
+    /// OSS documents 1-7 for Archive and 1-365 for Cold/Deep Cold Archive.
+    /// This SDK enforces only the 1-365 union; the class-specific limit is
+    /// application policy.
+    pub fn days(mut self, days: u32) -> Self {
+        self.days = Some(days);
+        self
+    }
+
+    /// Set the Cold/Deep Cold Archive restore priority. Omitted means OSS's
+    /// default (`Standard`).
+    pub fn tier(mut self, tier: RestoreTier) -> Self {
+        self.tier = Some(tier);
+        self
+    }
+
+    /// Send the request. The SDK never retries.
+    ///
+    /// Returns [`RestoreOutcome::InProgress`] for the documented
+    /// `409 RestoreAlreadyInProgress` response because an already-running
+    /// restore is an expected state, not a failure; the request id stays in
+    /// `diagnostics`.
+    pub async fn send(self) -> Result<RestoreObjectResponse, Error> {
+        validate_bucket(Operation::RestoreObject, self.bucket)?;
+        validate_key(Operation::RestoreObject, self.key)?;
+        let days = self.days.ok_or_else(|| {
+            Error::invalid(Some(Operation::RestoreObject), "restore days is required")
+        })?;
+        check_restore_days(days)
+            .map_err(|message| Error::invalid(Some(Operation::RestoreObject), message))?;
+        let body = restore_body(days, self.tier);
+        let mut request = PreparedRequest::new(
+            Operation::RestoreObject,
+            Method::POST,
+            self.bucket,
+            Some(self.key),
+        );
+        request.query("restore", None);
+        request.header("content-type", "application/xml");
+        request.empty_success_body = true;
+        request.body(UploadBody::bytes(body));
+        let success = match self.client.execute(request).await {
+            Ok(success) => success,
+            Err(Error::Service(service)) if service.is_restore_in_progress() => {
+                return Ok(RestoreObjectResponse {
+                    bucket: self.bucket.to_owned(),
+                    key: self.key.to_owned(),
+                    outcome: RestoreOutcome::InProgress,
+                    priority: None,
+                    version_id: None,
+                    diagnostics: diagnostics_from_service(&service),
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        let headers = &success.headers;
+        let outcome = if success.status == reqwest::StatusCode::ACCEPTED {
+            RestoreOutcome::Started
+        } else {
+            RestoreOutcome::AlreadyRestored
+        };
+        Ok(RestoreObjectResponse {
+            bucket: self.bucket.to_owned(),
+            key: self.key.to_owned(),
+            outcome,
+            priority: header_string(headers, "x-oss-object-restore-priority")
+                .as_deref()
+                .and_then(parse_restore_tier),
+            version_id: header_string(headers, "x-oss-version-id"),
+            diagnostics: success.diagnostics,
+        })
+    }
+}
+
+/// Builder for [`Client::list_multipart_uploads`].
+#[must_use = "call .send().await to list multipart uploads"]
+pub struct ListMultipartUploads<'a> {
+    client: &'a Client,
+    bucket: &'a str,
+    prefix: Option<String>,
+    key_marker: Option<String>,
+    upload_id_marker: Option<String>,
+    max_uploads: u32,
+}
+
+impl<'a> ListMultipartUploads<'a> {
+    /// Only return uploads whose keys start with `prefix`.
+    pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = Some(prefix.into());
+        self
+    }
+
+    /// Continue after this key. OSS pagination uses both markers together.
+    pub fn key_marker(mut self, key_marker: impl Into<String>) -> Self {
+        self.key_marker = Some(key_marker.into());
+        self
+    }
+
+    /// Continue after this upload id. Send it with the matching key marker.
+    pub fn upload_id_marker(mut self, upload_id_marker: impl Into<String>) -> Self {
+        self.upload_id_marker = Some(upload_id_marker.into());
+        self
+    }
+
+    /// Set `max-uploads` (1..=1000; default 1000).
+    pub fn max_uploads(mut self, max_uploads: u32) -> Self {
+        self.max_uploads = max_uploads;
+        self
+    }
+
+    /// Send the request. The SDK never retries.
+    pub async fn send(self) -> Result<ListMultipartUploadsResponse, Error> {
+        validate_bucket(Operation::ListMultipartUploads, self.bucket)?;
+        if let Some(prefix) = &self.prefix {
+            check_prefix(prefix).map_err(|message| {
+                Error::invalid(Some(Operation::ListMultipartUploads), message)
+            })?;
+        }
+        if let Some(key_marker) = &self.key_marker {
+            check_key_marker(key_marker).map_err(|message| {
+                Error::invalid(Some(Operation::ListMultipartUploads), message)
+            })?;
+        }
+        if let Some(upload_id_marker) = &self.upload_id_marker {
+            check_upload_id(upload_id_marker).map_err(|message| {
+                Error::invalid(Some(Operation::ListMultipartUploads), message)
+            })?;
+        }
+        check_max_keys(self.max_uploads)
+            .map_err(|message| Error::invalid(Some(Operation::ListMultipartUploads), message))?;
+        let mut request = PreparedRequest::new(
+            Operation::ListMultipartUploads,
+            Method::GET,
+            self.bucket,
+            None,
+        );
+        request.query("uploads", None);
+        request.query("encoding-type", Some("url".to_owned()));
+        request.query("max-uploads", Some(self.max_uploads.to_string()));
+        if let Some(prefix) = &self.prefix {
+            if !prefix.is_empty() {
+                request.query("prefix", Some(prefix.clone()));
+            }
+        }
+        if let Some(key_marker) = &self.key_marker {
+            request.query("key-marker", Some(key_marker.clone()));
+        }
+        if let Some(upload_id_marker) = &self.upload_id_marker {
+            request.query("upload-id-marker", Some(upload_id_marker.clone()));
+        }
+        let success = self.client.execute(request).await?;
+        let diagnostics = success.diagnostics.clone();
+        let root = xml::parse(&success.body).map_err(|error| {
+            decode_unknown(
+                Operation::ListMultipartUploads,
+                Some(reqwest::StatusCode::OK),
+                diagnostics.clone(),
+                error.message(),
+            )
+        })?;
+        if root.name != "ListMultipartUploadsResult" {
+            return Err(decode_unknown(
+                Operation::ListMultipartUploads,
+                Some(reqwest::StatusCode::OK),
+                diagnostics,
+                "unexpected ListMultipartUploads response document",
+            ));
+        }
+        let mut uploads = Vec::new();
+        for upload in root.children_named("Upload") {
+            let Some(key) = upload.child_text_raw("Key") else {
+                return Err(decode_unknown(
+                    Operation::ListMultipartUploads,
+                    Some(reqwest::StatusCode::OK),
+                    success.diagnostics.clone(),
+                    "ListMultipartUploads returned an upload without a Key",
+                ));
+            };
+            let Some(upload_id) = upload.child_text_raw("UploadId") else {
+                return Err(decode_unknown(
+                    Operation::ListMultipartUploads,
+                    Some(reqwest::StatusCode::OK),
+                    success.diagnostics.clone(),
+                    "ListMultipartUploads returned an upload without an UploadId",
+                ));
+            };
+            uploads.push(MultipartUploadSummary {
+                key: decode_url_if_encoded(
+                    Operation::ListMultipartUploads,
+                    reqwest::StatusCode::OK,
+                    &root,
+                    key,
+                    success.diagnostics.clone(),
+                )?,
+                upload_id: upload_id.to_owned(),
+                initiated: upload.child_text("Initiated").map(ToOwned::to_owned),
+                storage_class: upload.child_text("StorageClass").map(StorageClass::parse),
+            });
+        }
+        let mut common_prefixes = Vec::new();
+        for common in root.children_named("CommonPrefixes") {
+            if let Some(prefix) = common.child_text_raw("Prefix") {
+                common_prefixes.push(decode_url_if_encoded(
+                    Operation::ListMultipartUploads,
+                    reqwest::StatusCode::OK,
+                    &root,
+                    prefix,
+                    success.diagnostics.clone(),
+                )?);
+            }
+        }
+        Ok(ListMultipartUploadsResponse {
+            bucket: root.child_text("Bucket").unwrap_or(self.bucket).to_owned(),
+            prefix: decode_optional_if_encoded(
+                Operation::ListMultipartUploads,
+                &root,
+                root.child_text_raw("Prefix"),
+                success.diagnostics.clone(),
+            )?,
+            delimiter: decode_optional_if_encoded(
+                Operation::ListMultipartUploads,
+                &root,
+                root.child_text_raw("Delimiter"),
+                success.diagnostics.clone(),
+            )?,
+            key_marker: decode_optional_if_encoded(
+                Operation::ListMultipartUploads,
+                &root,
+                root.child_text_raw("KeyMarker"),
+                success.diagnostics.clone(),
+            )?,
+            upload_id_marker: root.child_text_raw("UploadIdMarker").map(ToOwned::to_owned),
+            next_key_marker: decode_optional_if_encoded(
+                Operation::ListMultipartUploads,
+                &root,
+                root.child_text_raw("NextKeyMarker"),
+                success.diagnostics.clone(),
+            )?,
+            next_upload_id_marker: root
+                .child_text_raw("NextUploadIdMarker")
+                .map(ToOwned::to_owned),
+            max_uploads: root
+                .child_text("MaxUploads")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(self.max_uploads),
+            is_truncated: root
+                .child_text("IsTruncated")
+                .is_some_and(|value| value.eq_ignore_ascii_case("true")),
+            uploads,
+            common_prefixes,
+            diagnostics: success.diagnostics,
+        })
+    }
+}
+
+fn check_delimiter(delimiter: &str) -> Result<(), String> {
+    if delimiter.is_empty() {
+        return Err("delimiter must not be empty".into());
+    }
+    if delimiter.len() > 8 || delimiter.bytes().any(|byte| byte < 0x20) {
+        return Err("delimiter must be a short, control-free string".into());
+    }
+    Ok(())
+}
+
+fn check_token(token: &str) -> Result<(), String> {
+    if token.is_empty() {
+        return Err("continuation token must not be empty".into());
+    }
+    if token.len() > 8192
+        || token
+            .bytes()
+            .any(|byte| byte < 0x20 || byte == 0x7f || byte == b' ')
+    {
+        return Err("continuation token must be printable ASCII without spaces".into());
+    }
+    Ok(())
+}
+
+fn diagnostics_from_service(service: &crate::error::ServiceError) -> Diagnostics {
+    Diagnostics {
+        request_id: service.request_id.clone(),
+        host_id: service.host_id.clone(),
+        ec: service.ec.clone(),
+        server_time_ms: service.server_time_ms,
+        ..Diagnostics::default()
+    }
+}
+
+fn delete_multiple_body(keys: &[String], quiet: bool) -> Vec<u8> {
+    let mut body = String::from("<Delete><Quiet>");
+    body.push_str(if quiet { "true" } else { "false" });
+    body.push_str("</Quiet>");
+    for key in keys {
+        body.push_str("<Object><Key>");
+        body.push_str(&escape_xml_text(key));
+        body.push_str("</Key></Object>");
+    }
+    body.push_str("</Delete>");
+    body.into_bytes()
+}
+
+fn restore_body(days: u32, tier: Option<RestoreTier>) -> Vec<u8> {
+    let mut body = format!("<RestoreRequest><Days>{days}</Days>");
+    if let Some(tier) = tier {
+        body.push_str("<JobParameters><Tier>");
+        body.push_str(tier.as_str());
+        body.push_str("</Tier></JobParameters>");
+    }
+    body.push_str("</RestoreRequest>");
+    body.into_bytes()
 }
 
 fn parse_etag(value: Option<&str>) -> Option<ETag> {
@@ -1306,18 +2623,19 @@ fn complete_body(parts: &[CompletedPart]) -> Vec<u8> {
     body.into_bytes()
 }
 
-fn decode_key_if_encoded(
+fn decode_url_if_encoded(
     operation: Operation,
     status: reqwest::StatusCode,
     root: &xml::Node,
     key: &str,
     diagnostics: Diagnostics,
 ) -> Result<String, Error> {
-    // Only decode when OSS explicitly says it URL-encoded the key, matching the
-    // documented `encoding-type=url` contract.
-    let encoded = root
-        .child_text("EncodingType")
-        .is_some_and(|value| value.eq_ignore_ascii_case("url"));
+    // Only decode when OSS explicitly says it URL-encoded the value, matching
+    // the documented `encoding-type=url` / `url2` contract. Percent decoding
+    // never treats `+` as space.
+    let encoded = root.child_text("EncodingType").is_some_and(|value| {
+        value.eq_ignore_ascii_case("url") || value.eq_ignore_ascii_case("url2")
+    });
     if encoded {
         percent_decode(key).map_err(|message| {
             Error::OutcomeUnknown(Box::new(crate::error::OutcomeUnknown::new(
@@ -1331,6 +2649,24 @@ fn decode_key_if_encoded(
         })
     } else {
         Ok(key.to_owned())
+    }
+}
+
+fn decode_optional_if_encoded(
+    operation: Operation,
+    root: &xml::Node,
+    value: Option<&str>,
+    diagnostics: Diagnostics,
+) -> Result<Option<String>, Error> {
+    match value {
+        Some(value) => Ok(Some(decode_url_if_encoded(
+            operation,
+            reqwest::StatusCode::OK,
+            root,
+            value,
+            diagnostics,
+        )?)),
+        None => Ok(None),
     }
 }
 
@@ -1391,6 +2727,78 @@ mod tests {
         assert_eq!(
             body,
             "<CompleteMultipartUpload><Part><PartNumber>2</PartNumber><ETag>\"a&amp;b\"</ETag></Part></CompleteMultipartUpload>"
+        );
+    }
+
+    #[test]
+    fn restore_info_parses_in_progress_and_restored_with_comma_date() {
+        let in_progress = parse_restore_info("ongoing-request=\"true\"");
+        assert_eq!(in_progress.state, RestoreState::InProgress);
+        assert!(in_progress.expiry.is_none());
+        assert_eq!(in_progress.raw, "ongoing-request=\"true\"");
+
+        let restored = parse_restore_info(
+            "ongoing-request=\"false\", expiry-date=\"Fri, 21 Dec 2012 00:00:00 GMT\"",
+        );
+        assert_eq!(restored.state, RestoreState::Restored);
+        assert_eq!(
+            restored.expiry.as_deref(),
+            Some("Fri, 21 Dec 2012 00:00:00 GMT")
+        );
+
+        let unknown = parse_restore_info("something else");
+        assert_eq!(unknown.state, RestoreState::Unknown);
+        assert_eq!(unknown.raw, "something else");
+
+        let malformed_flag = parse_restore_info("ongoing-request=\"maybe\"");
+        assert_eq!(malformed_flag.state, RestoreState::Unknown);
+        assert_eq!(malformed_flag.raw, "ongoing-request=\"maybe\"");
+
+        // `Restored` requires the expiry that OSS documents for the completed
+        // state. Missing, empty, or unparseable expiry stays Unknown so a
+        // caller never treats an object as readable indefinitely.
+        for malformed in [
+            "ongoing-request=\"false\"",
+            "ongoing-request=\"false\", expiry-date=\"\"",
+            "ongoing-request=\"false\", expiry-date=\"not-a-date\"",
+            "ongoing-request=\"false\", expiry-date=\"Fri, 32 Dec 2012 00:00:00 GMT\"",
+            "ongoing-request=\"false\", expiry-date=\"Fri, 21 Dec 2012 00:00:00\"",
+            "ongoing-request=\"false\", expiry-date=\"Fri, 21 Dec 2012 00:00:00 XYZ\"",
+        ] {
+            let info = parse_restore_info(malformed);
+            assert_eq!(info.state, RestoreState::Unknown, "value {malformed:?}");
+            assert!(info.expiry.is_none(), "value {malformed:?}");
+            assert_eq!(info.raw, malformed);
+        }
+    }
+
+    #[test]
+    fn delete_multiple_body_is_exact_and_escaped() {
+        let body = delete_multiple_body(&["a&b".into(), "dir/c d".into()], false);
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            "<Delete><Quiet>false</Quiet><Object><Key>a&amp;b</Key></Object><Object><Key>dir/c d</Key></Object></Delete>"
+        );
+        let body = delete_multiple_body(&["k".into()], true);
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            "<Delete><Quiet>true</Quiet><Object><Key>k</Key></Object></Delete>"
+        );
+    }
+
+    #[test]
+    fn restore_body_includes_tier_only_when_set() {
+        assert_eq!(
+            String::from_utf8(restore_body(2, None)).unwrap(),
+            "<RestoreRequest><Days>2</Days></RestoreRequest>"
+        );
+        assert_eq!(
+            String::from_utf8(restore_body(
+                30,
+                Some(RestoreTier::Expedited),
+            ))
+            .unwrap(),
+            "<RestoreRequest><Days>30</Days><JobParameters><Tier>Expedited</Tier></JobParameters></RestoreRequest>"
         );
     }
 }

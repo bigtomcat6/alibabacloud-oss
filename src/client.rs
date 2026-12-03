@@ -1,6 +1,7 @@
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -263,11 +264,10 @@ impl Endpoint {
         self.path_style
     }
 
-    fn authority(&self, bucket: &str) -> String {
-        let mut authority = if self.path_style {
-            self.host.clone()
-        } else {
-            format!("{bucket}.{}", self.host)
+    fn authority(&self, bucket: Option<&str>) -> String {
+        let mut authority = match bucket {
+            Some(bucket) if !self.path_style => format!("{bucket}.{}", self.host),
+            _ => self.host.clone(),
         };
         if let Some(port) = self.port {
             authority.push(':');
@@ -278,14 +278,16 @@ impl Endpoint {
 
     fn url(
         &self,
-        bucket: &str,
+        bucket: Option<&str>,
         key: Option<&str>,
         query: &[(String, Option<String>)],
     ) -> Result<Url, String> {
         let mut path = String::new();
-        if self.path_style {
-            path.push('/');
-            path.push_str(bucket);
+        if let Some(bucket) = bucket {
+            if self.path_style {
+                path.push('/');
+                path.push_str(bucket);
+            }
         }
         match key {
             Some(key) => {
@@ -499,11 +501,15 @@ impl Client {
 pub(crate) struct PreparedRequest<'a> {
     pub operation: Operation,
     pub method: Method,
-    pub bucket: &'a str,
+    /// `None` for service-level operations such as `ListBuckets`, which sign
+    /// the root path `/`.
+    pub bucket: Option<&'a str>,
     pub key: Option<&'a str>,
     pub query: Vec<(String, Option<String>)>,
     pub headers: Vec<Header>,
     pub body: Option<UploadBody>,
+    /// Extra headers to sign beyond the OSS default set (for example `range`).
+    pub additional_headers: Vec<String>,
     /// Whether a non-empty, non-Error success body is unexpected.
     pub empty_success_body: bool,
 }
@@ -518,11 +524,27 @@ impl<'a> PreparedRequest<'a> {
         Self {
             operation,
             method,
-            bucket,
+            bucket: Some(bucket),
             key,
             query: Vec::new(),
             headers: Vec::new(),
             body: None,
+            additional_headers: Vec::new(),
+            empty_success_body: false,
+        }
+    }
+
+    /// A service-level request (`GET /`) that is not scoped to a bucket.
+    pub(crate) fn new_service(operation: Operation, method: Method) -> Self {
+        Self {
+            operation,
+            method,
+            bucket: None,
+            key: None,
+            query: Vec::new(),
+            headers: Vec::new(),
+            body: None,
+            additional_headers: Vec::new(),
             empty_success_body: false,
         }
     }
@@ -543,11 +565,173 @@ impl<'a> PreparedRequest<'a> {
     }
 }
 
-pub(crate) struct RawSuccess {
+pub(crate) struct RawSuccess<'a> {
     pub status: StatusCode,
     pub diagnostics: Diagnostics,
     pub headers: HeaderMap,
     pub body: Bytes,
+    redactor: Redactor<'a>,
+}
+
+impl RawSuccess<'_> {
+    /// Scrub a service-controlled diagnostic value with this request's
+    /// redactor (AccessKey id/secret, STS token, signed Authorization).
+    pub(crate) fn scrub(&self, value: &str) -> Option<String> {
+        self.redactor.clean(value, 1024)
+    }
+
+    pub(crate) fn scrub_opt(&self, value: Option<String>) -> Option<String> {
+        self.redactor.clean_opt(value)
+    }
+}
+
+/// Success response whose body has not been consumed.
+pub(crate) struct RawStreamSuccess {
+    pub status: StatusCode,
+    pub diagnostics: Diagnostics,
+    pub headers: HeaderMap,
+    pub body: reqwest::Response,
+}
+
+/// Streaming body of a successful [`crate::Client::get_object`].
+///
+/// Bytes are yielded as they arrive; the response is never parsed or buffered
+/// as XML. If the connection ends before the declared `Content-Length` is
+/// reached, or sends more than declared, the stream yields one
+/// [`Error::OutcomeUnknown`] with phase `Body`. A read has no server-side
+/// mutation, so such an error is never ambiguous.
+pub struct ObjectStream {
+    inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static>>,
+    diagnostics: Diagnostics,
+    status: u16,
+    expected_length: Option<u64>,
+    received: u64,
+    ended: bool,
+    failed: bool,
+}
+
+impl ObjectStream {
+    pub(crate) fn new(
+        response: reqwest::Response,
+        diagnostics: Diagnostics,
+        expected_length: Option<u64>,
+    ) -> Self {
+        Self {
+            status: response.status().as_u16(),
+            inner: Box::pin(response.bytes_stream()),
+            diagnostics,
+            expected_length,
+            received: 0,
+            ended: false,
+            failed: false,
+        }
+    }
+
+    /// The response HTTP status (`200` or `206` for a ranged read).
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    /// Response diagnostics captured when the headers arrived.
+    pub fn diagnostics(&self) -> &Diagnostics {
+        &self.diagnostics
+    }
+}
+
+impl fmt::Debug for ObjectStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObjectStream")
+            .field("status", &self.status)
+            .field("diagnostics", &self.diagnostics)
+            .field("expected_length", &self.expected_length)
+            .field("received", &self.received)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Stream for ObjectStream {
+    type Item = Result<Bytes, Error>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.ended || this.failed {
+            return Poll::Ready(None);
+        }
+        loop {
+            match this.inner.as_mut().poll_next(cx) {
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    this.received = this.received.saturating_add(chunk.len() as u64);
+                    if let Some(expected) = this.expected_length {
+                        if this.received > expected {
+                            this.failed = true;
+                            return Poll::Ready(Some(Err(object_body_error(
+                                this.status,
+                                this.diagnostics.clone(),
+                                "response body exceeded the declared Content-Length",
+                                None,
+                            ))));
+                        }
+                    }
+                    return Poll::Ready(Some(Ok(chunk)));
+                }
+                Poll::Ready(Some(Err(source))) => {
+                    this.failed = true;
+                    return Poll::Ready(Some(Err(object_body_error(
+                        this.status,
+                        this.diagnostics.clone(),
+                        "response body could not be read completely",
+                        Some(Box::new(source)),
+                    ))));
+                }
+                Poll::Ready(None) => {
+                    this.ended = true;
+                    if let Some(expected) = this.expected_length {
+                        if this.received != expected {
+                            return Poll::Ready(Some(Err(object_body_error(
+                                this.status,
+                                this.diagnostics.clone(),
+                                "response body ended before the declared Content-Length was reached",
+                                None,
+                            ))));
+                        }
+                    }
+                    return Poll::Ready(None);
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+fn object_body_error(
+    status: u16,
+    diagnostics: Diagnostics,
+    detail: &'static str,
+    source: Option<Box<dyn std::error::Error + Send + Sync>>,
+) -> Error {
+    // GetObject cannot mutate; OutcomeUnknown::new therefore leaves
+    // `may_have_applied` false.
+    Error::OutcomeUnknown(Box::new(OutcomeUnknown::new(
+        Operation::GetObject,
+        UnknownPhase::Body,
+        Some(status),
+        diagnostics,
+        detail,
+        source,
+    )))
+}
+
+struct ResponseHead<'a> {
+    operation: Operation,
+    method: Method,
+    status: StatusCode,
+    diagnostics: Diagnostics,
+    empty_success_body: bool,
+    redactor: Redactor<'a>,
+    response: reqwest::Response,
 }
 
 pub(crate) enum BodyReadError {
@@ -556,10 +740,114 @@ pub(crate) enum BodyReadError {
 }
 
 impl Client {
-    pub(crate) async fn execute(
+    pub(crate) async fn execute<'a>(
+        &'a self,
+        request: PreparedRequest<'_>,
+    ) -> Result<RawSuccess<'a>, Error> {
+        let head = self.send_signed(request).await?;
+        let ResponseHead {
+            operation,
+            method,
+            status,
+            diagnostics,
+            empty_success_body,
+            redactor,
+            mut response,
+        } = head;
+
+        // HEAD responses never carry a body.
+        if method == Method::HEAD {
+            return Ok(RawSuccess {
+                status,
+                diagnostics,
+                headers: response.headers().clone(),
+                body: Bytes::new(),
+                redactor,
+            });
+        }
+
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_SUCCESS_BODY as u64)
+        {
+            return Err(success_body_too_large(operation, status, diagnostics));
+        }
+
+        let body = match read_bounded(&mut response, MAX_SUCCESS_BODY, false).await {
+            Ok(body) => body,
+            Err(BodyReadError::TooLarge) => {
+                // The bytes were read but not retained. For a read this is a
+                // local size rejection; for a mutation the request was already
+                // processed, so the outcome must stay ambiguous instead of
+                // claiming that nothing was sent.
+                return Err(success_body_too_large(operation, status, diagnostics));
+            }
+            Err(BodyReadError::Transport(source)) => {
+                let mut unknown = OutcomeUnknown::new(
+                    operation,
+                    UnknownPhase::Body,
+                    Some(status.as_u16()),
+                    diagnostics,
+                    "response body could not be read completely",
+                    Some(Box::new(source)),
+                );
+                unknown.may_have_applied = operation.may_mutate();
+                return Err(Error::OutcomeUnknown(Box::new(unknown)));
+            }
+        };
+
+        if !body.is_empty() {
+            if let Some(error_doc) = xml::parse_error_tolerant(&body) {
+                return Err(Error::Service(Box::new(service_error_from_document(
+                    operation,
+                    status,
+                    &diagnostics,
+                    error_doc,
+                    &redactor,
+                ))));
+            }
+            if empty_success_body {
+                return Err(decode_unknown(
+                    operation,
+                    Some(status),
+                    diagnostics,
+                    "unexpected non-empty success response body",
+                ));
+            }
+        }
+
+        Ok(RawSuccess {
+            status,
+            diagnostics,
+            headers: response.headers().clone(),
+            body,
+            redactor,
+        })
+    }
+
+    /// Send a request whose success body must be streamed to the caller.
+    ///
+    /// Error responses are read and classified exactly like [`Self::execute`];
+    /// a success response is returned without buffering or parsing its body.
+    /// This is for `GetObject`, where object bytes are not XML and must not be
+    /// retained in memory.
+    pub(crate) async fn execute_stream(
         &self,
+        request: PreparedRequest<'_>,
+    ) -> Result<RawStreamSuccess, Error> {
+        let head = self.send_signed(request).await?;
+        Ok(RawStreamSuccess {
+            status: head.status,
+            diagnostics: head.diagnostics,
+            headers: head.response.headers().clone(),
+            body: head.response,
+        })
+    }
+
+    async fn send_signed<'a>(
+        &'a self,
         mut request: PreparedRequest<'_>,
-    ) -> Result<RawSuccess, Error> {
+    ) -> Result<ResponseHead<'a>, Error> {
         let now = OffsetDateTime::now_utc();
         // Diagnostic values from the service are scrubbed of the exact
         // credential material this request used before they are retained or
@@ -596,6 +884,7 @@ impl Client {
             request.header("content-length", length.to_string());
             additional.push("content-length".to_owned());
         }
+        additional.extend(request.additional_headers.iter().cloned());
 
         validate_headers(&request.headers, request.operation)?;
 
@@ -684,79 +973,14 @@ impl Client {
             ))));
         }
 
-        // HEAD responses never carry a body.
-        if request.method == Method::HEAD {
-            return Ok(RawSuccess {
-                status,
-                diagnostics,
-                headers: response.headers().clone(),
-                body: Bytes::new(),
-            });
-        }
-
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_SUCCESS_BODY as u64)
-        {
-            return Err(success_body_too_large(
-                request.operation,
-                status,
-                diagnostics,
-            ));
-        }
-
-        let body = match read_bounded(&mut response, MAX_SUCCESS_BODY, false).await {
-            Ok(body) => body,
-            Err(BodyReadError::TooLarge) => {
-                // The bytes were read but not retained. For a read this is a
-                // local size rejection; for a mutation the request was already
-                // processed, so the outcome must stay ambiguous instead of
-                // claiming that nothing was sent.
-                return Err(success_body_too_large(
-                    request.operation,
-                    status,
-                    diagnostics,
-                ));
-            }
-            Err(BodyReadError::Transport(source)) => {
-                let mut unknown = OutcomeUnknown::new(
-                    request.operation,
-                    UnknownPhase::Body,
-                    Some(status.as_u16()),
-                    diagnostics,
-                    "response body could not be read completely",
-                    Some(Box::new(source)),
-                );
-                unknown.may_have_applied = request.operation.may_mutate();
-                return Err(Error::OutcomeUnknown(Box::new(unknown)));
-            }
-        };
-
-        if !body.is_empty() {
-            if let Some(error_doc) = xml::parse_error_tolerant(&body) {
-                return Err(Error::Service(Box::new(service_error_from_document(
-                    request.operation,
-                    status,
-                    &diagnostics,
-                    error_doc,
-                    &redactor,
-                ))));
-            }
-            if request.empty_success_body {
-                return Err(decode_unknown(
-                    request.operation,
-                    Some(status),
-                    diagnostics,
-                    "unexpected non-empty success response body",
-                ));
-            }
-        }
-
-        Ok(RawSuccess {
+        Ok(ResponseHead {
+            operation: request.operation,
+            method: request.method,
             status,
             diagnostics,
-            headers: response.headers().clone(),
-            body,
+            empty_success_body: request.empty_success_body,
+            redactor,
+            response,
         })
     }
 }
@@ -897,6 +1121,16 @@ impl<'a> Redactor<'a> {
         redacted
     }
 
+    /// A normalized endpoint hint must not retain even a credential embedded
+    /// in a hostname label. Ordinary error codes still use standalone ID matches.
+    fn host_contains_credential(&self, host: &str) -> bool {
+        self.values
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(self.access_key_id))
+            .any(|value| !value.is_empty() && host.contains(&value.to_ascii_lowercase()))
+    }
+
     fn clean(&self, value: &str, max_chars: usize) -> Option<String> {
         // Strip control characters first so a secret split by an embedded CR/LF
         // cannot reassemble into an unrecognized value, then redact, then
@@ -1012,6 +1246,46 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Sanitize an endpoint reported inside an OSS error document.
+///
+/// The value is only diagnostic. Only a bare ASCII hostname is accepted: no
+/// scheme, userinfo, port, path, query, fragment, percent escape, or other
+/// URL syntax. The ASCII-lowercased host is discarded if it contains a known
+/// request credential. The SDK never follows or routes to this value.
+fn sanitize_service_endpoint(redactor: &Redactor, value: String) -> Option<String> {
+    let candidate = value.trim();
+    if candidate.is_empty()
+        || candidate.bytes().any(|byte| {
+            byte.is_ascii_control()
+                || byte.is_ascii_whitespace()
+                || matches!(
+                    byte,
+                    b'%' | b'/' | b'\\' | b'?' | b'#' | b'@' | b':' | b'[' | b']'
+                )
+        })
+    {
+        return None;
+    }
+    let host = candidate.to_ascii_lowercase();
+    (valid_service_hostname(&host) && !redactor.host_contains_credential(&host)).then_some(host)
+}
+
+fn valid_service_hostname(host: &str) -> bool {
+    host.len() <= 253
+        && host.contains('.')
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+}
+
 fn service_error(
     operation: Operation,
     status: StatusCode,
@@ -1036,6 +1310,9 @@ fn service_error(
         ec: redactor
             .clean_opt(document.ec)
             .or_else(|| diagnostics.ec.clone()),
+        endpoint: document
+            .endpoint
+            .and_then(|value| sanitize_service_endpoint(redactor, value)),
         recommend_doc: redactor.clean_opt(document.recommend_doc),
         server_time_ms: diagnostics.server_time_ms,
         may_have_applied: operation.may_mutate()
@@ -1077,6 +1354,9 @@ fn service_error_from_document(
         ec: redactor
             .clean_opt(document.ec)
             .or_else(|| diagnostics.ec.clone()),
+        endpoint: document
+            .endpoint
+            .and_then(|value| sanitize_service_endpoint(redactor, value)),
         recommend_doc: redactor.clean_opt(document.recommend_doc),
         server_time_ms: diagnostics.server_time_ms,
         // A success-status Error body on a mutation is conservatively
@@ -1189,10 +1469,61 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_hint_requires_a_bare_normalized_hostname() {
+        let credentials = Credentials::new("SyntheticAKID", "synthetic-secret")
+            .with_security_token("synthetic-token");
+        let redactor = Redactor::new(&credentials);
+
+        let hint = |value: &str| sanitize_service_endpoint(&redactor, value.to_owned());
+        assert_eq!(
+            hint("OSS-CN-SHANGHAI.ALIYUNCS.COM").as_deref(),
+            Some("oss-cn-shanghai.aliyuncs.com")
+        );
+        for invalid in [
+            "",
+            "https://oss-cn-shanghai.aliyuncs.com",
+            "oss-cn-shanghai.aliyuncs.com:443",
+            "oss-cn-shanghai.aliyuncs.com/path",
+            "oss-cn-shanghai.aliyuncs.com?query",
+            "oss-cn-shanghai.aliyuncs.com#fragment",
+            "user@oss-cn-shanghai.aliyuncs.com",
+            "%6Fss-cn-shanghai.aliyuncs.com",
+            "oss cn shanghai.aliyuncs.com",
+            "localhost",
+            "oss-cn-shanghai.aliyuncs.com.",
+            "-bad.aliyuncs.com",
+            "bad-.aliyuncs.com",
+        ] {
+            assert_eq!(hint(invalid), None, "accepted {invalid:?}");
+        }
+
+        // Normalization happens before redaction: a reflected credential is
+        // dropped, including when only case differs.
+        assert_eq!(hint("SyntheticAKID.oss-cn-shanghai.aliyuncs.com"), None);
+        assert_eq!(hint("syntheticakid.oss-cn-shanghai.aliyuncs.com"), None);
+        assert_eq!(hint("synthetic-token.oss-cn-shanghai.aliyuncs.com"), None);
+        assert_eq!(hint("prefixSYNTHETIC-SECRETsuffix.example.invalid"), None);
+        assert_eq!(hint("prefixSYNTHETIC-TOKENsuffix.example.invalid"), None);
+    }
+
+    #[test]
+    fn redactor_keeps_exact_case_matching_for_ordinary_diagnostics() {
+        let credentials = Credentials::new("SyntheticAKID", "SyntheticSecret")
+            .with_security_token("SyntheticToken");
+        let redactor = Redactor::new(&credentials);
+        // Ordinary diagnostics keep exact-case matching: an STS-shaped label
+        // is not redacted unless it is the actual token.
+        assert_eq!(
+            redactor.clean("label: SYNTHETICTOKEN", 1024).as_deref(),
+            Some("label: SYNTHETICTOKEN")
+        );
+    }
+
+    #[test]
     fn loopback_endpoint_uses_path_style_and_plain_http() {
         let endpoint = Endpoint::parse("http://127.0.0.1:9999").unwrap();
         assert!(endpoint.path_style);
-        let url = endpoint.url("bucket-name", Some("a b"), &[]).unwrap();
+        let url = endpoint.url(Some("bucket-name"), Some("a b"), &[]).unwrap();
         assert_eq!(url.as_str(), "http://127.0.0.1:9999/bucket-name/a%20b");
     }
 
@@ -1200,7 +1531,9 @@ mod tests {
     fn real_endpoint_uses_virtual_host_without_bucket_in_request_path() {
         let endpoint = Endpoint::parse("oss-cn-hangzhou.aliyuncs.com").unwrap();
         assert!(!endpoint.path_style);
-        let url = endpoint.url("bucket-name", Some("dir/a b+c"), &[]).unwrap();
+        let url = endpoint
+            .url(Some("bucket-name"), Some("dir/a b+c"), &[])
+            .unwrap();
         assert_eq!(
             url.as_str(),
             "https://bucket-name.oss-cn-hangzhou.aliyuncs.com/dir/a%20b%2Bc"
@@ -1210,7 +1543,9 @@ mod tests {
     #[test]
     fn consecutive_slashes_are_preserved() {
         let endpoint = Endpoint::parse("http://localhost:1234").unwrap();
-        let url = endpoint.url("bucket-name", Some("a//b/"), &[]).unwrap();
+        let url = endpoint
+            .url(Some("bucket-name"), Some("a//b/"), &[])
+            .unwrap();
         assert_eq!(url.as_str(), "http://localhost:1234/bucket-name/a//b/");
     }
 
@@ -1219,14 +1554,14 @@ mod tests {
         let virtual_host = Endpoint::parse("https://oss-cn-hangzhou.aliyuncs.com").unwrap();
         assert_eq!(
             virtual_host
-                .url("bucket-name", None, &[("versioning".into(), None)])
+                .url(Some("bucket-name"), None, &[("versioning".into(), None)])
                 .unwrap()
                 .as_str(),
             "https://bucket-name.oss-cn-hangzhou.aliyuncs.com/?versioning"
         );
         let path = Endpoint::parse("http://localhost:1234").unwrap();
         assert_eq!(
-            path.url("bucket-name", None, &[("versioning".into(), None)])
+            path.url(Some("bucket-name"), None, &[("versioning".into(), None)])
                 .unwrap()
                 .as_str(),
             "http://localhost:1234/bucket-name/?versioning"
@@ -1238,7 +1573,7 @@ mod tests {
         let endpoint = Endpoint::parse("http://localhost:1234").unwrap();
         let url = endpoint
             .url(
-                "bucket-name",
+                Some("bucket-name"),
                 Some("key"),
                 &[("uploadId".into(), Some("id +/=x".into()))],
             )
