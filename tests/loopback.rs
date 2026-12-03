@@ -3782,6 +3782,270 @@ async fn head_unrepresentable_copy_metadata_is_none_and_plain_copy_is_unchanged(
 }
 
 #[tokio::test]
+async fn head_copy_metadata_accepts_plaintext_aes256_and_exact_kms_with_signed_head() {
+    let copy_body = r#"<CopyObjectResult><ETag>"COPIED"</ETag><LastModified>2018-12-28T09:41:56.000Z</LastModified></CopyObjectResult>"#;
+    let max_key_id = "k".repeat(1024);
+    let server = mock(vec![
+        ok(&[("content-type", "text/plain")], ""),
+        ok(
+            &[
+                ("content-type", "text/plain"),
+                ("x-oss-server-side-encryption", "AES256"),
+            ],
+            "",
+        ),
+        ok(
+            &[
+                ("content-type", "text/plain"),
+                ("x-oss-server-side-encryption", "KMS"),
+                ("x-oss-server-side-encryption-key-id", "kms-key-1"),
+            ],
+            "",
+        ),
+        ok(
+            &[
+                ("content-type", "text/plain"),
+                ("x-oss-server-side-encryption", "KMS"),
+                ("x-oss-server-side-encryption-key-id", max_key_id.as_str()),
+            ],
+            "",
+        ),
+        ok(&[], copy_body),
+    ])
+    .await;
+
+    let (plain, plain_metadata) = server
+        .client
+        .head_object("bucket-ok", "k")
+        .send_with_copy_metadata()
+        .await
+        .unwrap();
+    assert_eq!(plain.server_side_encryption, None);
+    let plain_metadata = plain_metadata.expect("plaintext keeps the replay snapshot");
+    assert_eq!(plain_metadata.content_type.as_deref(), Some("text/plain"));
+
+    let (aes, aes_metadata) = server
+        .client
+        .head_object("bucket-ok", "k")
+        .send_with_copy_metadata()
+        .await
+        .unwrap();
+    assert_eq!(
+        aes.server_side_encryption,
+        Some(oss_native_sdk::ServerSideEncryption::Aes256)
+    );
+    assert!(aes_metadata.is_some());
+
+    let (kms, kms_metadata) = server
+        .client
+        .head_object("bucket-ok", "k")
+        .send_with_copy_metadata()
+        .await
+        .unwrap();
+    assert_eq!(
+        kms.server_side_encryption,
+        Some(oss_native_sdk::ServerSideEncryption::Kms {
+            key_id: Some("kms-key-1".into())
+        })
+    );
+    let kms_metadata = kms_metadata.expect("KMS with an exact key id keeps the snapshot");
+
+    let (max_kms, max_kms_metadata) = server
+        .client
+        .head_object("bucket-ok", "k")
+        .send_with_copy_metadata()
+        .await
+        .unwrap();
+    assert_eq!(
+        max_kms.server_side_encryption,
+        Some(oss_native_sdk::ServerSideEncryption::Kms {
+            key_id: Some(max_key_id.clone())
+        })
+    );
+    assert!(
+        max_kms_metadata.is_some(),
+        "a 1024-char exact id is still raw==parsed"
+    );
+
+    // Replaying the exact metadata never adds encryption implicitly: the
+    // caller must set it explicitly. This keeps the snapshot's contract
+    // fail-closed.
+    server
+        .client
+        .copy_object("bucket-ok", "k", "bucket-ok", "k")
+        .source_etag_match(oss_native_sdk::ETag::new("\"E\""))
+        .preserve_metadata(kms_metadata)
+        .send()
+        .await
+        .unwrap();
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    for request in &requests[..4] {
+        assert_eq!(request.method(), "HEAD");
+        assert_eq!(request.path(), "/bucket-ok/k");
+        assert!(request.header("content-length").is_none());
+        assert!(request.header("x-oss-server-side-encryption").is_none());
+        assert!(request
+            .header("x-oss-server-side-encryption-key-id")
+            .is_none());
+        let signed = sign_with(request, "HEAD", request.path(), &[]);
+        assert_eq!(signed.authorization, request.authorization());
+    }
+    let copy = &requests[4];
+    assert_eq!(copy.method(), "PUT");
+    assert!(copy.header("x-oss-server-side-encryption").is_none());
+    assert!(copy.header("x-oss-server-side-encryption-key-id").is_none());
+    assert!(copy.header("x-oss-object-acl").is_none());
+    assert_eq!(copy.header("x-oss-metadata-directive"), Some("REPLACE"));
+}
+
+#[tokio::test]
+async fn head_copy_metadata_declines_ambiguous_or_unsupported_encryption() {
+    let padded_algorithm = format!("{}AES256", "\u{a0}".repeat(1024));
+    let max_key_id = "k".repeat(1024);
+    let over_cap_key_id = "k".repeat(1025);
+    let cases = vec![
+        (
+            "orphan key id",
+            vec![("x-oss-server-side-encryption-key-id", "kms-key-1")],
+        ),
+        (
+            "AES256 with key id",
+            vec![
+                ("x-oss-server-side-encryption", "AES256"),
+                ("x-oss-server-side-encryption-key-id", "kms-key-1"),
+            ],
+        ),
+        (
+            "KMS without key id",
+            vec![("x-oss-server-side-encryption", "KMS")],
+        ),
+        (
+            "duplicate algorithm header",
+            vec![
+                ("x-oss-server-side-encryption", "KMS"),
+                ("x-oss-server-side-encryption", "AES256"),
+                ("x-oss-server-side-encryption-key-id", "kms-key-1"),
+            ],
+        ),
+        (
+            "empty algorithm header",
+            vec![("x-oss-server-side-encryption", "")],
+        ),
+        (
+            "empty key id header",
+            vec![
+                ("x-oss-server-side-encryption", "KMS"),
+                ("x-oss-server-side-encryption-key-id", ""),
+            ],
+        ),
+        ("SM4", vec![("x-oss-server-side-encryption", "SM4")]),
+        (
+            "unknown algorithm",
+            vec![("x-oss-server-side-encryption", "custom")],
+        ),
+        (
+            "data encryption present",
+            vec![("x-oss-server-side-data-encryption", "SM4")],
+        ),
+        (
+            "empty data encryption",
+            vec![("x-oss-server-side-data-encryption", "")],
+        ),
+        (
+            "algorithm raw trim mismatch",
+            vec![("x-oss-server-side-encryption", "\u{a0}AES256")],
+        ),
+        (
+            "algorithm raw truncation hides value",
+            vec![("x-oss-server-side-encryption", padded_algorithm.as_str())],
+        ),
+        (
+            "KMS id raw trim mismatch",
+            vec![
+                ("x-oss-server-side-encryption", "KMS"),
+                ("x-oss-server-side-encryption-key-id", "\u{a0}key-1\u{a0}"),
+            ],
+        ),
+        (
+            "KMS id internal control filtered",
+            vec![
+                ("x-oss-server-side-encryption", "KMS"),
+                ("x-oss-server-side-encryption-key-id", "key-\tid"),
+            ],
+        ),
+        (
+            "KMS id over parser cap",
+            vec![
+                ("x-oss-server-side-encryption", "KMS"),
+                (
+                    "x-oss-server-side-encryption-key-id",
+                    over_cap_key_id.as_str(),
+                ),
+            ],
+        ),
+        (
+            "valid exact-cap KMS id stays accepted",
+            vec![
+                ("x-oss-server-side-encryption", "KMS"),
+                ("x-oss-server-side-encryption-key-id", max_key_id.as_str()),
+            ],
+        ),
+    ];
+    let mut responses = Vec::new();
+    for (_, headers) in &cases {
+        let mut all = vec![("content-type", "text/plain")];
+        all.extend_from_slice(headers);
+        responses.push(response("200 OK", &all, ""));
+    }
+    responses.push(response(
+        "200 OK",
+        &[
+            ("content-type", "text/plain"),
+            ("x-oss-server-side-encryption", "AES256"),
+            ("x-oss-server-side-encryption-key-id", "kms-key-1"),
+        ],
+        "",
+    ));
+    let server = mock(responses).await;
+
+    for (label, _) in &cases {
+        let (head, metadata) = server
+            .client
+            .head_object("bucket-ok", "k")
+            .send_with_copy_metadata()
+            .await
+            .unwrap();
+        assert_eq!(head.content_type.as_deref(), Some("text/plain"), "{label}");
+        if *label == "valid exact-cap KMS id stays accepted" {
+            assert!(metadata.is_some(), "{label}");
+        } else {
+            assert!(metadata.is_none(), "{label}");
+        }
+    }
+
+    // Ordinary HEAD is unchanged: it still reports AES256 and drops the
+    // meaningless key id. That loss is exactly why the replay snapshot is None.
+    let ordinary = server
+        .client
+        .head_object("bucket-ok", "k")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ordinary.server_side_encryption,
+        Some(oss_native_sdk::ServerSideEncryption::Aes256)
+    );
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), cases.len() + 1);
+    let first = &requests[0];
+    let signed = sign_with(first, "HEAD", first.path(), &[]);
+    assert_eq!(signed.authorization, first.authorization());
+}
+
+#[tokio::test]
 async fn copy_object_unknown_acl_is_rejected_before_the_request() {
     let server = mock(vec![]).await;
     let error = server
