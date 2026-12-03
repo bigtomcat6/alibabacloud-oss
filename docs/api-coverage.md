@@ -2,7 +2,8 @@
 
 **Repository:** `oss-native-sdk` (standalone crate)  
 **Status:** current scope contract; v0.1.0 extended 2026-12-03 with the Task 1
-browser operations (list/download/delete/restore). Documentation reviewed 2026-12-03.
+browser operations (list/download/delete/restore) and 2026-12-04 with read-only
+`GetObjectACL`. Documentation reviewed 2026-12-04.
 **Target API:** Alibaba Cloud OSS REST API (China site); async Rust; native V4 signing (`OSS4-HMAC-SHA256`)  
 **Boundary:** This document records official documentation and scope decisions only. It used no cloud credentials, made no OSS request, and incurred no charges. It does not modify the ObjPort application, other repositories, or `.git`.  
 **Framing:** This table defines what is promised, not proof that the full API is implemented. The current slice serves only ObjPort's browser/document workflow; everything else is a backlog for later sessions, not a schedule.
@@ -31,8 +32,8 @@ Consequently:
 ### 1.2 Explicitly not promised
 
 - No promise of all REST operations, all request headers, response headers, XML elements, or error codes.
-- No control plane other than `GetBucketVersioning`, including basic Bucket CRUD, ACL, Policy, Lifecycle, CORS, Logging, Replication, Inventory, Website, Tags, Encryption, WORM, AccessPoint, and similar families. `ListBuckets` is a service-level read and does not start control-plane write support.
-- No operations beyond those listed in section 2, including `ListObjects` (V1), `ListObjectVersions`, `GetObjectMeta`, `UploadPartCopy`, `CleanRestoredObject`, ACL, symlink, tagging, or version-addressed requests.
+- No control plane other than `GetBucketVersioning`, including basic Bucket CRUD, bucket ACL, Policy, Lifecycle, CORS, Logging, Replication, Inventory, Website, Tags, Encryption, WORM, AccessPoint, and similar families. `ListBuckets` is a service-level read and does not start control-plane write support.
+- No object ACL mutation. `GetObjectACL` is read-only; `PutObjectACL` is not covered. No operations beyond those listed in section 2, including `ListObjects` (V1), `ListObjectVersions`, `GetObjectMeta`, `UploadPartCopy`, `CleanRestoredObject`, `PutObjectACL`, symlink, tagging, or version-addressed requests.
 - No automatic paginator, retry, concurrency, resumable transfer, automatic partitioning, or checksum policy. Listing operations expose their documented cursors; this table does not add an aggregate paginator.
 - No specialized APIs: Vectors, Tables, AI VibeFlow, Resource pool QoS, LiveChannel, or OSS Agent.
 - No OSS-HDFS. It is a separate access service, not an operation family of this REST SDK.
@@ -41,7 +42,7 @@ Consequently:
 
 ## 2. Current promised operations
 
-The current scope has exactly the sixteen operations below. "Typed surface" means the operation provides typed request/response models for this slice, not raw XML passthrough. The first nine are the original v0.1.0 slice; the rest were added on 2026-12-03 for ObjPort's browser operations.
+The current scope has exactly the seventeen operations below. "Typed surface" means the operation provides typed request/response models for this slice, not raw XML passthrough. The first nine are the original v0.1.0 slice; seven were added on 2026-12-03 for ObjPort's browser operations; `GetObjectACL` was added read-only on 2026-12-04.
 
 | Operation | REST request | Official category | Typed surface | Covered | Explicit boundary |
 |---|---|---|---|---|---|
@@ -61,12 +62,14 @@ The current scope has exactly the sixteen operations below. "Typed surface" mean
 | [DeleteMultipleObjects](https://help.aliyun.com/zh/oss/developer-reference/deletemultipleobjects) | `POST /?delete` | Object / basic operations | request XML + response XML | Yes | 1-1000 keys; exact-body `Content-MD5`; quiet is caller-selected. Never infers success for a key OSS did not explicitly confirm; quiet blank body confirms only request acceptance. Confirmed and per-key error keys are retained exactly; per-key code/message are credential-scrubbed before exposure. |
 | [RestoreObject](https://help.aliyun.com/zh/oss/developer-reference/restoreobject) | `POST /ObjectName?restore` | Object / basic operations | request XML + response headers | Yes | Validates days 1-365 only; class-specific limits (Archive 1-7, Cold/Deep Cold 1-365) remain caller policy. Optional typed tier maps to `JobParameters.Tier`. Outcomes: Started (202), AlreadyRestored (200), InProgress (409 `RestoreAlreadyInProgress`). Parsed `restore_info` is Restored only with `ongoing-request="false"` plus a well-formed expiry HTTP date; otherwise Unknown with the raw value retained. |
 | [ListMultipartUploads](https://help.aliyun.com/zh/oss/developer-reference/listmultipartuploads) | `GET /?uploads` | Object / multipart upload | request + response XML | Yes | Supports `prefix`, `key-marker`, `upload-id-marker`, and `max-uploads`; exposes both `NextKeyMarker` and `NextUploadIdMarker`. A decoded `NextKeyMarker` is an opaque query cursor (for example `part%0Aname`), not a request path. No abort/cleanup policy. |
+| [GetObjectACL](https://help.aliyun.com/zh/oss/developer-reference/getobjectacl) | `GET /ObjectName?acl` | Object / ACL | response XML | Yes (read-only) | Current version only; no `versionId` parameter. Requires the documented HTTP 200; any other 2xx is a decode error carrying the actual status. Exposes `Owner` and the single `Grant` as typed `ObjectAcl`. The documented values `default`, `private`, `public-read`, and `public-read-write` stay distinct; `default` means the object inherits the bucket ACL. An unrecognized `Grant` is `Unknown` with the exact trimmed text retained and is never coerced to `default`. A missing/duplicate `AccessControlList` or `Grant`, an empty or nested `Grant`, a wrong root, non-whitespace text or CDATA outside the root or stray text inside the document, or malformed XML is a decode error. Excludes `PutObjectACL`. |
 
 ### 2.1 Typed-model boundary
 
 - Request and success responses use this SDK's own typed models; raw XML or arbitrary JSON is not the public primary interface.
 - Only fields declared by the model documentation are in scope. Unmodeled response headers, XML elements, or request options are outside the contract, even if the service or official page exposes them.
 - Optional response fields use optional types; missing values are not automatically defaulted. For example, a missing `GetBucketVersioning.Status` means "never enabled", not `Suspended`.
+- A `GetObjectACL` response never defaults a missing, duplicate, empty, or unrecognized `Grant`: malformed shapes, non-whitespace text/CDATA outside the root, a non-200 2xx status, or stray text are decode errors and an unrecognized value is `ObjectAcl::Unknown`, never `default`.
 - The SDK provides no generic paginator; `ListParts`, `ListBuckets`, `ListObjectsV2`, and `ListMultipartUploads` expose their documented pagination parameters and cursors only.
 - List response models never infer deletion success for an omitted key: `DeleteMultipleObjects` reports only keys OSS explicitly confirms. In quiet mode a blank success body confirms only that the batch was accepted.
 - Error responses guarantee only the error model actually used by this slice; a complete OSS error-code enumeration is not promised. Known auth, signature, region, object-state, not-found, and timeout conditions are classified conservatively. A wrong-region `Endpoint` hint is retained only as a normalized bare hostname; reflected credential material (including case-normalized or percent-encoded forms) drops it, and the SDK never routes to the hint.
@@ -84,7 +87,7 @@ The entries below are official operation-category starting points, used only as 
 | Region | [Region operations](https://help.aliyun.com/zh/oss/developer-reference/region-operations/) | `DescribeRegions` and other endpoint discovery | Not covered; region appears only in `ListBuckets` bucket data |
 | Bucket data reads | [Bucket operations](https://help.aliyun.com/zh/oss/developer-reference/bucket-operations/) / [Basic operations](https://help.aliyun.com/zh/oss/developer-reference/basic-operations/) | `ListObjects`, `ListObjectsV2`, and other bucket-level listings | `ListObjectsV2`; V1 and other listings not covered |
 | Bucket control plane | [Bucket operations](https://help.aliyun.com/zh/oss/developer-reference/bucket-operations/) | Create/delete Bucket and all configuration subfamilies | Only `GetBucketVersioning` (read-only); the rest are not covered |
-| Object data plane | [Object operations](https://help.aliyun.com/zh/oss/developer-reference/object-operations/) | Upload, download, delete, copy, restore, multipart, ACL, symlink, tags | 13 of the current scope are Object operations; ACL, symlink, tags, and other subresources are not covered |
+| Object data plane | [Object operations](https://help.aliyun.com/zh/oss/developer-reference/object-operations/) | Upload, download, delete, copy, restore, multipart, ACL, symlink, tags | 14 of the current scope are Object operations; `GetObjectACL` is read-only, while ACL writes, symlink, tags, and other subresources are not covered |
 | Specialized resource models | [API reference index](https://help.aliyun.com/zh/oss/developer-reference/api-reference/) | Vectors, Tables, AI VibeFlow, Resource pool QoS, LiveChannel, OSS Agent | Not covered |
 | Non-REST / adjacent | [OSS-HDFS service](https://help.aliyun.com/zh/oss/user-guide/oss-hdfs/) | HDFS-semantics access service, not an OSS REST operation category | Not applicable |
 
@@ -110,7 +113,7 @@ All of the following are unimplemented except the read-only `GetBucketVersioning
 |---|---|---|---|
 | Basic operations | [Basic operations](https://help.aliyun.com/zh/oss/developer-reference/basic-operations-1/) | `PutObject`, `GetObject`, `HeadObject`, `CopyObject`, `AppendObject`, `DeleteObject`, `DeleteMultipleObjects`, `RestoreObject`, `SelectObject`, and more | `PutObject`, `GetObject`, `HeadObject`, `CopyObject`, `DeleteObject`, `DeleteMultipleObjects`, `RestoreObject`; `AppendObject`, `SelectObject` not covered |
 | Multipart upload | [Multipart upload](https://help.aliyun.com/zh/oss/developer-reference/multipart-upload-2/) | `InitiateMultipartUpload`, `UploadPart`, `UploadPartCopy`, `CompleteMultipartUpload`, `AbortMultipartUpload`, `ListMultipartUploads`, `ListParts` | All except `UploadPartCopy` |
-| Object ACL | [PutObjectACL](https://help.aliyun.com/zh/oss/developer-reference/putobjectacl), [GetObjectACL](https://help.aliyun.com/zh/oss/developer-reference/getobjectacl) | Read/write object ACL | Not covered |
+| Object ACL | [PutObjectACL](https://help.aliyun.com/zh/oss/developer-reference/putobjectacl), [GetObjectACL](https://help.aliyun.com/zh/oss/developer-reference/getobjectacl) | Read/write object ACL | `GetObjectACL` read-only; `PutObjectACL` not covered |
 | Symlinks | [PutSymlink](https://help.aliyun.com/zh/oss/developer-reference/putsymlink), [GetSymlink](https://help.aliyun.com/zh/oss/developer-reference/getsymlink) | Create/read symlinks | Not covered |
 | Object tags | [PutObjectTagging](https://help.aliyun.com/zh/oss/developer-reference/putobjecttagging), [GetObjectTagging](https://help.aliyun.com/zh/oss/developer-reference/getobjecttagging), [DeleteObjectTagging](https://help.aliyun.com/zh/oss/developer-reference/deleteobjecttagging) | Add/get/delete object tags | Not covered |
 
@@ -140,7 +143,7 @@ Sorted by whether the object lifecycle becomes closed, not by operation count. E
 | P1 | Restore | `CleanRestoredObject` (`RestoreObject` and parsed restore state are covered) | [CleanRestoredObject](https://help.aliyun.com/zh/oss/developer-reference/cleanrestoredobject) | Archive/Cold read loop is covered up to restore state; cleanup of restored copies remains. |
 | P1 | Multipart gaps | `UploadPartCopy` (`ListMultipartUploads` is covered) | [UploadPartCopy](https://help.aliyun.com/zh/oss/developer-reference/uploadpartcopy) | Server-side copy of large parts remains; incomplete-upload discovery is covered. |
 | P2 | Bucket discovery | `DescribeRegions`, `GetBucketInfo`, `GetBucketLocation`, `GetBucketStat` (`ListBuckets` is covered) | [DescribeRegions](https://help.aliyun.com/zh/oss/developer-reference/describeregions), [GetBucketInfo](https://help.aliyun.com/zh/oss/developer-reference/getbucketinfo), [GetBucketLocation](https://help.aliyun.com/zh/oss/developer-reference/getbucketlocation), [GetBucketStat](https://help.aliyun.com/zh/oss/developer-reference/getbucketstat) | Still read-only; endpoint, location, and capacity diagnostics remain. |
-| P2 | Object subresources | ACL, symlinks, object tags | See 3.3 | Add incrementally as actual use requires. |
+| P2 | Object subresources | ACL, symlinks, object tags | See 3.3 | Read-only `GetObjectACL` is covered; `PutObjectACL`, symlinks, and object tags remain. Add incrementally as actual use requires. |
 | P2 | Version addressing | `versionId` on Get/Head/Delete/List | [Versioning](https://help.aliyun.com/zh/oss/developer-reference/versioning-1/) | Read-only versioning state is not enough; versioned object semantics need confirmation. |
 | P3 | Bucket control plane | ACL, Lifecycle, CORS, Logging, Replication, etc. | See 3.2 | Large and outside ObjPort's current path; unscheduled by default. |
 
@@ -152,6 +155,7 @@ Phases are work splits, not date commitments; each phase can shrink independentl
 |---|---|---|---|---|
 | v0.1.0 (done) | The first nine operations in section 2 | Close ObjPort's original slice | All nine rows have typed models and tests; V4 and request/response fixture tests are reproducible | Other Object operations, control-plane writes, specialized families |
 | Task 1 (done 2026-12-03) | `GetObject`, `ListObjectsV2`, `DeleteObject`, `DeleteMultipleObjects`, `RestoreObject`, `ListMultipartUploads`, `ListBuckets` | Close the browser read/delete/restore loop | Exact signed request tests, streamed/truncated read tests, empty/truncated page tests, delete MD5/quiet/per-key tests, restore outcomes, parsed restore state, and error classification tests pass; no live-cloud call | `GetObjectMeta`, legacy `ListObjects`, `ListObjectVersions`, `UploadPartCopy`, `CleanRestoredObject`, version addressing, control-plane writes |
+| ACL read (done 2026-12-04) | `GetObjectACL` | Read-only object ACL inspection for ObjPort | Exact signed `?acl` request; documented HTTP 200 required; `default`/`private`/`public-read`/`public-read-write` stay distinct; unknown `Grant` retained as `Unknown`; malformed documents, including outer text/CDATA, are decode errors with the actual status; `RequestId`/`EC` retained; no live-cloud call | `PutObjectACL`, bucket ACL, versionId |
 | v0.2 | `GetObjectMeta`, `ListObjects`, `ListObjectVersions` | Fill read/traversal compatibility gaps | Pagination/version listing behavior and empty results are tested; no forced caching of whole objects | Deletion/restore changes, part copy |
 | v0.3 | `CleanRestoredObject`, `UploadPartCopy` | Close the remaining restore/part-copy loop | Restore cleanup and part-copy boundaries are tested | Bucket configuration writes |
 | v0.4 | `DescribeRegions`, `GetBucketInfo`, `GetBucketLocation`, `GetBucketStat`; `versionId` parameters | Read-only diagnostics and version addressing | Runs with read-only permissions; versioned Get/Head/Delete behavior is tested | Control-plane writes such as `PutBucketVersioning` |

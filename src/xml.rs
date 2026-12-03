@@ -122,15 +122,19 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Node, XmlError> {
                         .unescape()
                         .map_err(|_| XmlError("XML text could not be unescaped"))?;
                     node.text.push_str(&unescaped);
+                } else if !text.iter().copied().all(quick_xml::utils::is_whitespace) {
+                    // A reference that decodes to whitespace is not literal XML whitespace.
+                    return Err(XmlError("XML document has text outside the root element"));
                 }
             }
             Ok(Event::CData(cdata)) => {
+                let Some(node) = stack.last_mut() else {
+                    return Err(XmlError("XML document has CDATA outside the root element"));
+                };
                 let cdata = cdata.into_inner();
-                if let Some(node) = stack.last_mut() {
-                    let text = std::str::from_utf8(cdata.as_ref())
-                        .map_err(|_| XmlError("XML CDATA is not valid UTF-8"))?;
-                    node.text.push_str(text);
-                }
+                let text = std::str::from_utf8(cdata.as_ref())
+                    .map_err(|_| XmlError("XML CDATA is not valid UTF-8"))?;
+                node.text.push_str(text);
             }
             Ok(Event::Decl(_)) | Ok(Event::Comment(_)) | Ok(Event::PI(_)) => {}
             Ok(Event::DocType(_)) => {
@@ -269,6 +273,40 @@ mod tests {
     #[test]
     fn rejects_dtd() {
         assert!(parse(br#"<!DOCTYPE foo><foo/>"#).is_err());
+    }
+
+    #[test]
+    fn rejects_non_whitespace_text_or_cdata_outside_the_root() {
+        assert!(parse(b"<R/>junk").is_err());
+        assert!(parse(b"junk<R/>").is_err());
+        assert!(parse(b"<![CDATA[junk]]><R/>").is_err());
+        assert!(parse(b"<R/><![CDATA[junk]]>").is_err());
+    }
+
+    #[test]
+    fn rejects_even_empty_or_whitespace_cdata_outside_the_root() {
+        assert!(parse(b"<R/><![CDATA[ ]]>").is_err());
+        assert!(parse(b"<![CDATA[ ]]><R/>").is_err());
+        assert!(parse(b"<R/><![CDATA[]]>").is_err());
+    }
+
+    #[test]
+    fn rejects_whitespace_character_references_outside_the_root() {
+        assert!(parse(b"<R/>&#x20;").is_err());
+        assert!(parse(b"&#32;<R/>").is_err());
+    }
+
+    #[test]
+    fn rejects_non_xml_whitespace_outside_the_root() {
+        assert!(parse("<R/>\u{a0}".as_bytes()).is_err());
+        assert!(parse(b"\x0C<R/>").is_err());
+    }
+
+    #[test]
+    fn allows_literal_xml_whitespace_outside_the_root() {
+        assert!(parse(b" \t\r\n<R/> \t\r\n").is_ok());
+        let root = parse(b" \t\r\n<R>&#x20;<![CDATA[value]]></R> \t\r\n").unwrap();
+        assert_eq!(root.text, " value");
     }
 
     #[test]

@@ -6,10 +6,11 @@ REST API**, using the official OSS V4 request signature
 
 This is deliberately **not** an S3 client and not a general-purpose OSS SDK.
 It exists to serve one application's upload/copy/multipart and browser
-read/delete/restore workflow, with an emphasis on unambiguous failure semantics
-over breadth.
+read/delete/restore/ACL-read workflow, with an emphasis on unambiguous failure
+semantics over breadth.
 
-- Crate: `oss-native-sdk` (v0.1.0 extended with Task 1, `publish = false`)
+- Crate: `oss-native-sdk` (v0.1.0 extended with Task 1 and the read-only
+  `GetObjectAcl`, `publish = false`)
 - License: Apache-2.0
 - Scope contract: [`docs/api-coverage.md`](docs/api-coverage.md)
 
@@ -29,6 +30,7 @@ over breadth.
 | `ListBuckets` | `GET /` | service-level; prefix/marker/max-keys |
 | `ListObjectsV2` | `GET /{bucket}?list-type=2` | prefix/delimiter/token/start-after |
 | `GetObject` | `GET /{key}` | streamed body; `Range`/`If-Match` |
+| `GetObjectAcl` | `GET /{key}?acl` | read-only; current version; `default` ≠ `private` |
 | `DeleteObject` | `DELETE /{key}` | |
 | `DeleteMultipleObjects` | `POST /?delete` | 1-1000 keys; exact `Content-MD5` |
 | `RestoreObject` | `POST /{key}?restore` | days 1-365; optional tier |
@@ -241,6 +243,17 @@ exposed but not recomputed by the SDK. Non-2xx responses are read and classified
 before any stream is returned, so `403 InvalidObjectState` is a normal service
 error, not a broken stream.
 
+`GetObjectAcl` is a read-only `GET /{key}?acl` of the current version; it does
+not send `versionId`. OSS documents HTTP 200 for it, so any other 2xx response
+is a decode error carrying the actual status. The four documented `Grant`
+values stay distinct, so `default` (the object inherits the bucket ACL) is
+never presented as `private`. An unrecognized `Grant` becomes
+`ObjectAcl::Unknown` with the exact trimmed text in `raw_acl`; it is never
+coerced to `default`. A missing or duplicate `AccessControlList`/`Grant`, an
+empty or nested `Grant`, a wrong root, stray non-whitespace text inside the
+document, non-whitespace text or CDATA outside the root, or unparseable XML is
+an `OutcomeUnknown` decode error instead of a usable ACL.
+
 `DeleteObject` is a single `DELETE`. `DeleteMultipleObjects` sends at most 1000
 keys and computes the exact-body `Content-MD5` locally. Its response never
 infers success for a key OSS did not confirm: verbose mode lists only explicitly
@@ -330,6 +343,10 @@ Tests are hermetic:
   empty/truncated pages; streamed full/range/truncated bodies; exact delete body
   and `Content-MD5`; quiet/verbose/omitted-key delete semantics; restore
   202/200/409 outcomes; parsed `RestoreInfo`; and the required error documents.
+- `GetObjectAcl` adds an exact signed `?acl` request, all four documented ACL
+  values as distinct variants, unknown `Grant` retention, non-200 2xx decode
+  errors that keep the received status, malformed-document and outer text/CDATA
+  decode errors, and `RequestId`/`EC` retention on `AccessDenied`.
 
 No real credentials, no real OSS endpoint, and no billable request are used.
 
@@ -337,5 +354,6 @@ No real credentials, no real OSS endpoint, and no billable request are used.
 
 Application policy - queues, SQLite, billing thresholds, lifecycle automation -
 does not belong in this crate. `ListObjects` (V1), `ListObjectVersions`,
-`UploadPartCopy`, `CleanRestoredObject`, version addressing, ACL/policy, and
-other object subresources are not implemented; see `docs/api-coverage.md`.
+`UploadPartCopy`, `CleanRestoredObject`, version addressing, object ACL writes,
+bucket/cluster ACL and policy, and other object subresources are not
+implemented; see `docs/api-coverage.md`.
