@@ -11,7 +11,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use oss_native_sdk::{
     Client, CompletedPart, CopyObjectMetadata, Credentials, Error, HeadObjectResponse, ObjectAcl,
-    RestoreOutcome, RestoreState, StorageClass, VersioningStatus,
+    ObjectTag, ObjectVersionEntry, RestoreOutcome, RestoreState, StorageClass, VersioningStatus,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -4391,4 +4391,1687 @@ async fn legacy_copy_metadata_path_is_unchanged_by_replay_validation() {
         requests[0].header("x-oss-metadata-directive"),
         Some("REPLACE")
     );
+}
+
+#[tokio::test]
+async fn get_object_meta_sends_object_meta_subresource_and_version_and_parses_headers() {
+    let server = mock(vec![
+        response(
+            "200 OK",
+            &[
+                ("etag", "\"1CF5A685959CA2ED8DE6E5F8ACC2\""),
+                ("content-length", "119914"),
+                ("last-modified", "Tue, 09 Apr 2019 06:24:00 GMT"),
+                ("x-oss-version-id", "CAEQ+abc/def="),
+                ("x-oss-transition-time", "Tue, 23 Apr 2024 07:21:42 GMT"),
+                ("x-oss-last-access-time", "Thu, 14 Oct 2021 11:49:05 GMT"),
+                ("x-oss-sealed-time", "Sat, 11 Oct 2025 06:41:42 GMT"),
+                ("x-oss-request-id", "meta-1"),
+            ],
+            "",
+        ),
+        response(
+            "200 OK",
+            &[
+                ("etag", "\"CURRENT\""),
+                ("content-length", "7"),
+                ("x-oss-request-id", "meta-2"),
+            ],
+            "",
+        ),
+    ])
+    .await;
+
+    let meta = server
+        .client
+        .get_object_meta("test-bucket", "dir/a b+%.txt")
+        .version_id("CAEQ+abc/def=")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(meta.content_length, Some(119914));
+    assert_eq!(
+        meta.etag.as_ref().map(|etag| etag.as_str()),
+        Some("\"1CF5A685959CA2ED8DE6E5F8ACC2\"")
+    );
+    assert_eq!(
+        meta.last_modified.as_deref(),
+        Some("Tue, 09 Apr 2019 06:24:00 GMT")
+    );
+    assert_eq!(meta.version_id.as_deref(), Some("CAEQ+abc/def="));
+    assert_eq!(
+        meta.transition_time.as_deref(),
+        Some("Tue, 23 Apr 2024 07:21:42 GMT")
+    );
+    assert_eq!(
+        meta.last_access_time.as_deref(),
+        Some("Thu, 14 Oct 2021 11:49:05 GMT")
+    );
+    assert_eq!(
+        meta.sealed_time.as_deref(),
+        Some("Sat, 11 Oct 2025 06:41:42 GMT")
+    );
+    assert_eq!(meta.diagnostics.request_id.as_deref(), Some("meta-1"));
+
+    // Absent versionId means the current version; objectMeta is still a bare,
+    // signed subresource (no `=`).
+    let current = server
+        .client
+        .get_object_meta("test-bucket", "current")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(current.content_length, Some(7));
+    assert!(current.version_id.is_none());
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].method(), "HEAD");
+    assert_eq!(
+        requests[0].path(),
+        "/test-bucket/dir/a%20b%2B%25.txt?objectMeta&versionId=CAEQ%2Babc%2Fdef%3D"
+    );
+    let signed = sign_with(
+        &requests[0],
+        "HEAD",
+        "/test-bucket/dir/a%20b%2B%25.txt",
+        &[],
+    );
+    assert_eq!(signed.authorization, requests[0].authorization());
+
+    assert_eq!(requests[1].method(), "HEAD");
+    assert_eq!(requests[1].path(), "/test-bucket/current?objectMeta");
+    let signed = sign_with(&requests[1], "HEAD", "/test-bucket/current", &[]);
+    assert_eq!(signed.authorization, requests[1].authorization());
+}
+
+#[tokio::test]
+async fn get_object_meta_rejects_invalid_version_ids_and_keeps_read_errors_unambiguous() {
+    let server = mock(vec![response(
+        "404 Not Found",
+        &[
+            ("x-oss-request-id", "meta-missing"),
+            ("x-oss-ec", "0016-00000502"),
+        ],
+        "",
+    )])
+    .await;
+
+    assert!(matches!(
+        server
+            .client
+            .get_object_meta("test-bucket", "missing")
+            .version_id("")
+            .send()
+            .await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        server
+            .client
+            .get_object_meta("test-bucket", "missing")
+            .version_id("bad\nid")
+            .send()
+            .await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(server.requests.lock().unwrap().is_empty());
+
+    let error = server
+        .client
+        .get_object_meta("test-bucket", "missing")
+        .send()
+        .await
+        .unwrap_err();
+    let service = error.service().expect("service error");
+    assert_eq!(service.http_status, 404);
+    assert!(service.is_not_found());
+    assert_eq!(service.request_id.as_deref(), Some("meta-missing"));
+    assert!(!error.is_ambiguous_mutation());
+}
+
+#[tokio::test]
+async fn get_object_meta_tolerates_invalid_numeric_and_etag_fields() {
+    let server = mock(vec![response(
+        "200 OK",
+        &[
+            ("etag", " "),
+            ("content-length", "not-a-number"),
+            ("x-oss-request-id", "meta-invalid"),
+        ],
+        "",
+    )])
+    .await;
+
+    let meta = server
+        .client
+        .get_object_meta("test-bucket", "invalid-fields")
+        .send()
+        .await
+        .unwrap();
+    assert!(meta.content_length.is_none());
+    assert!(meta.etag.is_none());
+    assert_eq!(meta.diagnostics.request_id.as_deref(), Some("meta-invalid"));
+}
+
+#[tokio::test]
+async fn list_objects_v1_sends_marker_filters_and_decodes_keys() {
+    let body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult>
+  <Name>test-bucket</Name>
+  <Prefix>dir%2F%E4%B8%AD%E6%96%87%20</Prefix>
+  <Marker>dir%2Fold%20key</Marker>
+  <NextMarker>dir%2F%E4%B8%AD%E6%96%87%20next%2Bkey</NextMarker>
+  <MaxKeys>2</MaxKeys>
+  <Delimiter>%2F</Delimiter>
+  <EncodingType>url</EncodingType>
+  <IsTruncated>true</IsTruncated>
+  <Contents>
+    <Key>dir%2F%E4%B8%AD%E6%96%87%20a%2Bb%20c.txt</Key>
+    <LastModified>2024-01-02T03:04:05.000Z</LastModified>
+    <ETag>"ETAG1"</ETag>
+    <Type>Normal</Type>
+    <Size>42</Size>
+    <StorageClass>ColdArchive</StorageClass>
+    <RestoreInfo>ongoing-request="true"</RestoreInfo>
+  </Contents>
+  <Contents>
+    <Key>dir%2F%E4%B8%AD%E6%96%87%20raw+plus</Key>
+    <Size>0</Size>
+    <StorageClass>Standard</StorageClass>
+  </Contents>
+  <CommonPrefixes>
+    <Prefix>dir%2F%E4%B8%AD%E6%96%87%20sub%2F</Prefix>
+  </CommonPrefixes>
+</ListBucketResult>"#;
+    let server = mock(vec![ok(&[("x-oss-request-id", "v1-list")], body)]).await;
+
+    let listed = server
+        .client
+        .list_objects("test-bucket")
+        .prefix("dir/中文 ")
+        .marker("dir/old key")
+        .delimiter("/")
+        .max_keys(2)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(listed.bucket, "test-bucket");
+    assert_eq!(listed.prefix.as_deref(), Some("dir/中文 "));
+    assert_eq!(listed.marker.as_deref(), Some("dir/old key"));
+    assert_eq!(listed.next_marker.as_deref(), Some("dir/中文 next+key"));
+    assert_eq!(listed.delimiter.as_deref(), Some("/"));
+    assert_eq!(listed.max_keys, 2);
+    assert!(listed.is_truncated);
+    assert!(listed.has_more());
+    assert_eq!(listed.objects.len(), 2);
+    assert_eq!(listed.objects[0].key, "dir/中文 a+b c.txt");
+    assert_eq!(listed.objects[0].size, Some(42));
+    assert_eq!(
+        listed.objects[0].storage_class,
+        Some(StorageClass::ColdArchive)
+    );
+    assert_eq!(
+        listed.objects[0].restore_info.as_ref().unwrap().state,
+        RestoreState::InProgress
+    );
+    // A literal `+` in an encoding-type=url body stays a plus, not a space.
+    assert_eq!(listed.objects[1].key, "dir/中文 raw+plus");
+    assert_eq!(listed.common_prefixes, vec!["dir/中文 sub/".to_owned()]);
+    assert_eq!(listed.diagnostics.request_id.as_deref(), Some("v1-list"));
+
+    let requests = server.requests.lock().unwrap();
+    let request = &requests[0];
+    assert_eq!(request.method(), "GET");
+    assert_eq!(
+        request.path(),
+        "/test-bucket/?delimiter=%2F&encoding-type=url&marker=dir%2Fold%20key&max-keys=2&prefix=dir%2F%E4%B8%AD%E6%96%87%20"
+    );
+    let signed = sign_with(request, "GET", "/test-bucket/", &[]);
+    assert_eq!(signed.authorization, request.authorization());
+}
+
+#[tokio::test]
+async fn list_objects_v1_empty_last_page_and_invalid_filters() {
+    let body = r#"<ListBucketResult><Name>test-bucket</Name><Marker>last</Marker><MaxKeys>2</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>"#;
+    let server = mock(vec![ok(&[], body)]).await;
+
+    let listed = server
+        .client
+        .list_objects("test-bucket")
+        .marker("last")
+        .max_keys(2)
+        .send()
+        .await
+        .unwrap();
+    assert!(listed.objects.is_empty());
+    assert!(listed.common_prefixes.is_empty());
+    assert!(!listed.has_more());
+    assert!(listed.next_marker.is_none());
+    assert_eq!(listed.marker.as_deref(), Some("last"));
+
+    let client = &server.client;
+    assert!(matches!(
+        client.list_objects("test-bucket").max_keys(0).send().await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client
+            .list_objects("test-bucket")
+            .max_keys(1001)
+            .send()
+            .await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client
+            .list_objects("test-bucket")
+            .prefix("/leading")
+            .send()
+            .await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client.list_objects("test-bucket").marker("").send().await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client
+            .list_objects("test-bucket")
+            .delimiter("")
+            .send()
+            .await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn list_object_versions_preserves_delete_markers_and_round_trips_both_cursors() {
+    let body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListVersionsResult>
+  <Name>test-bucket</Name>
+  <Prefix>dir%2F</Prefix>
+  <KeyMarker>dir%2Fold%20key</KeyMarker>
+  <VersionIdMarker>ver+1/=</VersionIdMarker>
+  <NextKeyMarker>dir%2Fnext%20key</NextKeyMarker>
+  <NextVersionIdMarker>next+id/=</NextVersionIdMarker>
+  <MaxKeys>2</MaxKeys>
+  <Delimiter>%2F</Delimiter>
+  <EncodingType>url</EncodingType>
+  <IsTruncated>true</IsTruncated>
+  <Version>
+    <Key>dir%2Fa%20b%2Bc.txt</Key>
+    <VersionId>CAEQ+abc/def=</VersionId>
+    <IsLatest>true</IsLatest>
+    <LastModified>2024-01-02T03:04:05.000Z</LastModified>
+    <ETag>"ETAG1"</ETag>
+    <Type>Normal</Type>
+    <Size>42</Size>
+    <StorageClass>ColdArchive</StorageClass>
+    <RestoreInfo>ongoing-request="true"</RestoreInfo>
+  </Version>
+  <DeleteMarker>
+    <Key>dir%2Fa%20b%2Bc.txt</Key>
+    <VersionId>DM+1/=</VersionId>
+    <IsLatest>false</IsLatest>
+    <LastModified>2024-01-02T03:04:06.000Z</LastModified>
+  </DeleteMarker>
+  <Version>
+    <Key>dir%2Fa%20b%2Bc.txt</Key>
+    <VersionId>CAEQ-old</VersionId>
+    <IsLatest>false</IsLatest>
+    <Size>10</Size>
+  </Version>
+  <CommonPrefixes>
+    <Prefix>dir%2Fsub%2F</Prefix>
+  </CommonPrefixes>
+</ListVersionsResult>"#;
+    let last = r#"<ListVersionsResult><Name>test-bucket</Name><MaxKeys>100</MaxKeys><IsTruncated>false</IsTruncated></ListVersionsResult>"#;
+    let server = mock(vec![ok(&[], body), ok(&[], last)]).await;
+
+    let listed = server
+        .client
+        .list_object_versions("test-bucket")
+        .prefix("dir/")
+        .key_marker("dir/old key")
+        .version_id_marker("ver+1/=")
+        .delimiter("/")
+        .max_keys(2)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(listed.bucket, "test-bucket");
+    assert_eq!(listed.prefix.as_deref(), Some("dir/"));
+    assert_eq!(listed.key_marker.as_deref(), Some("dir/old key"));
+    // Version ids and version-id markers are not part of encoding-type=url.
+    assert_eq!(listed.version_id_marker.as_deref(), Some("ver+1/="));
+    assert_eq!(listed.next_key_marker.as_deref(), Some("dir/next key"));
+    assert_eq!(listed.next_version_id_marker.as_deref(), Some("next+id/="));
+    assert!(listed.has_more());
+    assert_eq!(listed.entries.len(), 3);
+
+    match &listed.entries[0] {
+        ObjectVersionEntry::Version(version) => {
+            assert_eq!(version.key, "dir/a b+c.txt");
+            assert_eq!(version.version_id.as_deref(), Some("CAEQ+abc/def="));
+            assert_eq!(version.is_latest, Some(true));
+            assert_eq!(
+                version.etag.as_ref().map(|etag| etag.as_str()),
+                Some("\"ETAG1\"")
+            );
+            assert_eq!(version.size, Some(42));
+            assert_eq!(version.storage_class, Some(StorageClass::ColdArchive));
+            assert_eq!(
+                version.restore_info.as_ref().unwrap().state,
+                RestoreState::InProgress
+            );
+        }
+        other => panic!("expected a version entry, got {other:?}"),
+    }
+    assert!(!listed.entries[0].is_delete_marker());
+    assert_eq!(listed.entries[0].version_id(), Some("CAEQ+abc/def="));
+
+    match &listed.entries[1] {
+        ObjectVersionEntry::DeleteMarker(marker) => {
+            assert_eq!(marker.key, "dir/a b+c.txt");
+            assert_eq!(marker.version_id.as_deref(), Some("DM+1/="));
+            assert_eq!(marker.is_latest, Some(false));
+            assert_eq!(
+                marker.last_modified.as_deref(),
+                Some("2024-01-02T03:04:06.000Z")
+            );
+        }
+        other => panic!("expected a delete marker, got {other:?}"),
+    }
+    assert!(listed.entries[1].is_delete_marker());
+    assert_eq!(listed.entries[1].version_id(), Some("DM+1/="));
+
+    match &listed.entries[2] {
+        ObjectVersionEntry::Version(version) => {
+            assert_eq!(version.version_id.as_deref(), Some("CAEQ-old"));
+            assert_eq!(version.size, Some(10));
+            assert!(version.etag.is_none());
+            assert!(version.storage_class.is_none());
+        }
+        other => panic!("expected a version entry, got {other:?}"),
+    }
+    assert_eq!(listed.common_prefixes, vec!["dir/sub/".to_owned()]);
+
+    {
+        let requests = server.requests.lock().unwrap();
+        let request = &requests[0];
+        assert_eq!(
+            request.path(),
+            "/test-bucket/?delimiter=%2F&encoding-type=url&key-marker=dir%2Fold%20key&max-keys=2&prefix=dir%2F&version-id-marker=ver%2B1%2F%3D&versions"
+        );
+        let signed = sign_with(request, "GET", "/test-bucket/", &[]);
+        assert_eq!(signed.authorization, request.authorization());
+    }
+
+    // Continue with both explicit cursors; the final page is empty.
+    let next_key = listed.next_key_marker.clone().unwrap();
+    let next_version = listed.next_version_id_marker.clone().unwrap();
+    let last_page = server
+        .client
+        .list_object_versions("test-bucket")
+        .key_marker(next_key)
+        .version_id_marker(next_version)
+        .send()
+        .await
+        .unwrap();
+    assert!(last_page.entries.is_empty());
+    assert!(!last_page.has_more());
+    assert!(last_page.next_key_marker.is_none());
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1].path(),
+        "/test-bucket/?encoding-type=url&key-marker=dir%2Fnext%20key&max-keys=100&version-id-marker=next%2Bid%2F%3D&versions"
+    );
+    let signed = sign_with(&requests[1], "GET", "/test-bucket/", &[]);
+    assert_eq!(signed.authorization, requests[1].authorization());
+}
+
+#[tokio::test]
+async fn list_object_versions_requires_key_marker_with_version_id_marker() {
+    let server = mock(vec![]).await;
+    let client = &server.client;
+
+    assert!(matches!(
+        client
+            .list_object_versions("test-bucket")
+            .version_id_marker("v1")
+            .send()
+            .await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client
+            .list_object_versions("test-bucket")
+            .key_marker("")
+            .send()
+            .await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client
+            .list_object_versions("test-bucket")
+            .key_marker("k")
+            .version_id_marker("bad\nid")
+            .send()
+            .await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client
+            .list_object_versions("test-bucket")
+            .max_keys(0)
+            .send()
+            .await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client
+            .list_object_versions("test-bucket")
+            .max_keys(1001)
+            .send()
+            .await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client
+            .list_object_versions("test-bucket")
+            .prefix("/leading")
+            .send()
+            .await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(server.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn list_object_versions_rejects_an_entry_without_a_key() {
+    let body = r#"<ListVersionsResult><Name>test-bucket</Name><Version><VersionId>v1</VersionId></Version></ListVersionsResult>"#;
+    let server = mock(vec![ok(&[], body)]).await;
+
+    let error = server
+        .client
+        .list_object_versions("test-bucket")
+        .send()
+        .await
+        .unwrap_err();
+    let unknown = error.unknown().expect("decode outcome");
+    assert_eq!(
+        unknown.operation,
+        oss_native_sdk::Operation::ListObjectVersions
+    );
+    assert_eq!(unknown.phase, oss_native_sdk::UnknownPhase::Decode);
+    assert!(!unknown.may_have_applied);
+}
+
+#[tokio::test]
+async fn list_objects_v1_rejects_an_entry_without_a_key() {
+    let body = r#"<ListBucketResult><Name>test-bucket</Name><Contents><Size>1</Size></Contents></ListBucketResult>"#;
+    let server = mock(vec![ok(&[], body)]).await;
+
+    let error = server
+        .client
+        .list_objects("test-bucket")
+        .send()
+        .await
+        .unwrap_err();
+    let unknown = error.unknown().expect("decode outcome");
+    assert_eq!(unknown.operation, oss_native_sdk::Operation::ListObjects);
+    assert_eq!(unknown.phase, oss_native_sdk::UnknownPhase::Decode);
+    assert!(!unknown.may_have_applied);
+}
+
+#[tokio::test]
+async fn list_objects_v1_malformed_truncation_is_a_decode_error() {
+    let missing =
+        r#"<ListBucketResult><Name>test-bucket</Name><MaxKeys>100</MaxKeys></ListBucketResult>"#;
+    let invalid = r#"<ListBucketResult><Name>test-bucket</Name><IsTruncated>maybe</IsTruncated></ListBucketResult>"#;
+    let no_cursor = r#"<ListBucketResult><Name>test-bucket</Name><IsTruncated>true</IsTruncated></ListBucketResult>"#;
+    let empty_cursor = r#"<ListBucketResult><Name>test-bucket</Name><IsTruncated>true</IsTruncated><NextMarker></NextMarker></ListBucketResult>"#;
+    let server = mock(vec![
+        ok(&[], missing),
+        ok(&[], invalid),
+        ok(&[], no_cursor),
+        ok(&[], empty_cursor),
+    ])
+    .await;
+
+    for body in [missing, invalid, no_cursor, empty_cursor] {
+        let error = server
+            .client
+            .list_objects("test-bucket")
+            .send()
+            .await
+            .unwrap_err();
+        let unknown = error.unknown().expect("decode outcome");
+        assert_eq!(unknown.operation, oss_native_sdk::Operation::ListObjects);
+        assert_eq!(unknown.phase, oss_native_sdk::UnknownPhase::Decode);
+        assert!(!unknown.may_have_applied);
+        assert!(!body.is_empty());
+    }
+    assert_eq!(server.requests.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn list_object_versions_malformed_truncation_is_a_decode_error() {
+    let missing = r#"<ListVersionsResult><Name>test-bucket</Name><MaxKeys>100</MaxKeys></ListVersionsResult>"#;
+    let invalid = r#"<ListVersionsResult><Name>test-bucket</Name><IsTruncated>maybe</IsTruncated></ListVersionsResult>"#;
+    let no_cursor = r#"<ListVersionsResult><Name>test-bucket</Name><IsTruncated>true</IsTruncated></ListVersionsResult>"#;
+    let empty_cursor = r#"<ListVersionsResult><Name>test-bucket</Name><IsTruncated>true</IsTruncated><NextKeyMarker></NextKeyMarker></ListVersionsResult>"#;
+    let server = mock(vec![
+        ok(&[], missing),
+        ok(&[], invalid),
+        ok(&[], no_cursor),
+        ok(&[], empty_cursor),
+    ])
+    .await;
+
+    for _ in 0..4 {
+        let error = server
+            .client
+            .list_object_versions("test-bucket")
+            .send()
+            .await
+            .unwrap_err();
+        let unknown = error.unknown().expect("decode outcome");
+        assert_eq!(
+            unknown.operation,
+            oss_native_sdk::Operation::ListObjectVersions
+        );
+        assert_eq!(unknown.phase, oss_native_sdk::UnknownPhase::Decode);
+        assert!(!unknown.may_have_applied);
+    }
+    assert_eq!(server.requests.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn list_object_versions_grouped_prefix_page_resumes_with_key_marker_only() {
+    // A truncated page that ends on a grouped CommonPrefixes entry has no
+    // version id to resume from: NextVersionIdMarker is empty. That is a valid
+    // page, and the caller must be able to resume with the key marker alone.
+    let grouped = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListVersionsResult>
+  <Name>test-bucket</Name>
+  <Prefix>dir%2F</Prefix>
+  <KeyMarker></KeyMarker>
+  <VersionIdMarker></VersionIdMarker>
+  <NextKeyMarker>dir%2Fsub%2F</NextKeyMarker>
+  <NextVersionIdMarker></NextVersionIdMarker>
+  <MaxKeys>1</MaxKeys>
+  <Delimiter>%2F</Delimiter>
+  <EncodingType>url</EncodingType>
+  <IsTruncated>true</IsTruncated>
+  <CommonPrefixes>
+    <Prefix>dir%2Fsub%2F</Prefix>
+  </CommonPrefixes>
+</ListVersionsResult>"#;
+    let last = r#"<ListVersionsResult><Name>test-bucket</Name><MaxKeys>100</MaxKeys><IsTruncated>false</IsTruncated></ListVersionsResult>"#;
+    let server = mock(vec![ok(&[], grouped), ok(&[], last)]).await;
+
+    let page = server
+        .client
+        .list_object_versions("test-bucket")
+        .prefix("dir/")
+        .delimiter("/")
+        .max_keys(1)
+        .send()
+        .await
+        .unwrap();
+    assert!(page.has_more());
+    assert_eq!(page.next_key_marker.as_deref(), Some("dir/sub/"));
+    assert!(page.next_version_id_marker.is_none());
+    assert!(page.version_id_marker.is_none());
+    assert!(page.entries.is_empty());
+    assert_eq!(page.common_prefixes, vec!["dir/sub/".to_owned()]);
+
+    let next_key = page.next_key_marker.clone().unwrap();
+    let final_page = server
+        .client
+        .list_object_versions("test-bucket")
+        .key_marker(next_key)
+        .send()
+        .await
+        .unwrap();
+    assert!(!final_page.has_more());
+    assert!(final_page.entries.is_empty());
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].path(),
+        "/test-bucket/?delimiter=%2F&encoding-type=url&max-keys=1&prefix=dir%2F&versions"
+    );
+    // Key-only resume: no version-id-marker is invented from an empty value.
+    assert_eq!(
+        requests[1].path(),
+        "/test-bucket/?encoding-type=url&key-marker=dir%2Fsub%2F&max-keys=100&versions"
+    );
+}
+
+#[tokio::test]
+async fn list_objects_v1_round_trips_xml_inexpressible_filters_and_decodes_once() {
+    // `%252F` encodes a literal `%2F`: one URL decode yields `%2F`, a second
+    // would yield `/`. `%01` is a control character XML 1.0 cannot carry
+    // literally; the official contract says encoding-type=url handles it.
+    let body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult>
+  <Name>test-bucket</Name>
+  <Prefix>ctl%01%252F</Prefix>
+  <Marker>mark%01%252F</Marker>
+  <MaxKeys>100</MaxKeys>
+  <Delimiter>%01</Delimiter>
+  <EncodingType>url</EncodingType>
+  <IsTruncated>false</IsTruncated>
+  <Contents>
+    <Key>ctl%01%252Fa.txt</Key>
+    <Size>1</Size>
+  </Contents>
+</ListBucketResult>"#;
+    let server = mock(vec![ok(&[], body)]).await;
+
+    let listed = server
+        .client
+        .list_objects("test-bucket")
+        .prefix("ctl\u{1}%2F")
+        .marker("mark\u{1}%2F")
+        .delimiter("\u{1}")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(listed.prefix.as_deref(), Some("ctl\u{1}%2F"));
+    assert_eq!(listed.marker.as_deref(), Some("mark\u{1}%2F"));
+    assert_eq!(listed.delimiter.as_deref(), Some("\u{1}"));
+    assert_eq!(listed.objects[0].key, "ctl\u{1}%2Fa.txt");
+    assert!(!listed.has_more());
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(
+        requests[0].path(),
+        "/test-bucket/?delimiter=%01&encoding-type=url&marker=mark%01%252F&max-keys=100&prefix=ctl%01%252F"
+    );
+    let signed = sign_with(&requests[0], "GET", "/test-bucket/", &[]);
+    assert_eq!(signed.authorization, requests[0].authorization());
+}
+
+#[tokio::test]
+async fn list_object_versions_round_trips_xml_inexpressible_filters_and_decodes_once() {
+    let body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListVersionsResult>
+  <Name>test-bucket</Name>
+  <Prefix>ctl%01%252F</Prefix>
+  <KeyMarker>mark%01%252F</KeyMarker>
+  <VersionIdMarker></VersionIdMarker>
+  <NextKeyMarker></NextKeyMarker>
+  <NextVersionIdMarker></NextVersionIdMarker>
+  <MaxKeys>100</MaxKeys>
+  <Delimiter>%01</Delimiter>
+  <EncodingType>url</EncodingType>
+  <IsTruncated>false</IsTruncated>
+  <Version>
+    <Key>ctl%01%252Fa.txt</Key>
+    <VersionId>CAEQ+abc/def=</VersionId>
+    <IsLatest>true</IsLatest>
+    <Size>1</Size>
+    <StorageClass>Standard</StorageClass>
+  </Version>
+</ListVersionsResult>"#;
+    let server = mock(vec![ok(&[], body)]).await;
+
+    let listed = server
+        .client
+        .list_object_versions("test-bucket")
+        .prefix("ctl\u{1}%2F")
+        .key_marker("mark\u{1}%2F")
+        .delimiter("\u{1}")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(listed.prefix.as_deref(), Some("ctl\u{1}%2F"));
+    assert_eq!(listed.key_marker.as_deref(), Some("mark\u{1}%2F"));
+    assert_eq!(listed.delimiter.as_deref(), Some("\u{1}"));
+    assert!(listed.version_id_marker.is_none());
+    assert_eq!(listed.entries.len(), 1);
+    assert_eq!(listed.entries[0].key(), "ctl\u{1}%2Fa.txt");
+    assert!(!listed.has_more());
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(
+        requests[0].path(),
+        "/test-bucket/?delimiter=%01&encoding-type=url&key-marker=mark%01%252F&max-keys=100&prefix=ctl%01%252F&versions"
+    );
+    let signed = sign_with(&requests[0], "GET", "/test-bucket/", &[]);
+    assert_eq!(signed.authorization, requests[0].authorization());
+}
+
+#[tokio::test]
+async fn list_object_versions_recognizes_uppercase_standard_storage_class() {
+    // The official never-versioned REST example (and the Go SDK fixture) uses
+    // the S3-compatible uppercase `STANDARD`; versioned examples use `Standard`.
+    let body = r#"<ListVersionsResult>
+  <Name>test-bucket</Name>
+  <MaxKeys>100</MaxKeys>
+  <IsTruncated>false</IsTruncated>
+  <Version>
+    <Key>example-object-1.jpg</Key>
+    <VersionId></VersionId>
+    <IsLatest>true</IsLatest>
+    <Size>20</Size>
+    <StorageClass>STANDARD</StorageClass>
+  </Version>
+  <Version>
+    <Key>example-object-2.jpg</Key>
+    <VersionId></VersionId>
+    <IsLatest>true</IsLatest>
+    <Size>20</Size>
+    <StorageClass>Standard</StorageClass>
+  </Version>
+  <Version>
+    <Key>example-object-3.jpg</Key>
+    <VersionId></VersionId>
+    <IsLatest>true</IsLatest>
+    <Size>20</Size>
+    <StorageClass>STANDARD_IA</StorageClass>
+  </Version>
+</ListVersionsResult>"#;
+    let server = mock(vec![ok(&[], body)]).await;
+
+    let listed = server
+        .client
+        .list_object_versions("test-bucket")
+        .send()
+        .await
+        .unwrap();
+    let classes: Vec<Option<StorageClass>> = listed
+        .entries
+        .iter()
+        .map(|entry| match entry {
+            ObjectVersionEntry::Version(version) => version.storage_class,
+            ObjectVersionEntry::DeleteMarker(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        classes,
+        vec![
+            Some(StorageClass::Standard),
+            Some(StorageClass::Standard),
+            Some(StorageClass::Unknown),
+        ]
+    );
+    assert_eq!(listed.entries[0].version_id(), None);
+}
+
+#[tokio::test]
+async fn upload_part_copy_sends_source_range_version_and_parses_copy_part_result() {
+    let body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<CopyPartResult>
+  <LastModified>2019-04-09T07:01:56.000Z</LastModified>
+  <ETag>"25A9F4ABFCC05743DF6E2C886C56****"</ETag>
+</CopyPartResult>"#;
+    let server = mock(vec![ok(
+        &[
+            ("content-range", "bytes 0-9/44"),
+            ("x-oss-copy-source-version-id", "CAEQ+source/v="),
+            ("x-oss-request-id", "part-copy-1"),
+        ],
+        body,
+    )])
+    .await;
+
+    let copied = server
+        .client
+        .upload_part_copy(
+            "test-bucket",
+            "dst/multi part.bin",
+            "upload-id-1",
+            2,
+            "source-bucket",
+            "src/a b+c%",
+        )
+        .source_version_id("CAEQ+source/v=")
+        .source_range(0, Some(9))
+        .source_etag_match(oss_native_sdk::ETag::new("\"SRC\""))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(copied.part_number, 2);
+    assert_eq!(
+        copied.etag.unwrap().as_str(),
+        "\"25A9F4ABFCC05743DF6E2C886C56****\""
+    );
+    assert_eq!(
+        copied.last_modified.as_deref(),
+        Some("2019-04-09T07:01:56.000Z")
+    );
+    assert_eq!(copied.source_version_id.as_deref(), Some("CAEQ+source/v="));
+    assert_eq!(
+        copied.diagnostics.request_id.as_deref(),
+        Some("part-copy-1")
+    );
+
+    let requests = server.requests.lock().unwrap();
+    let request = &requests[0];
+    assert_eq!(request.method(), "PUT");
+    assert_eq!(
+        request.path(),
+        "/test-bucket/dst/multi%20part.bin?partNumber=2&uploadId=upload-id-1"
+    );
+    assert_eq!(
+        request.header("x-oss-copy-source"),
+        Some("/source-bucket/src/a%20b%2Bc%25?versionId=CAEQ+source/v=")
+    );
+    assert_eq!(request.header("x-oss-copy-source-range"), Some("bytes=0-9"));
+    assert_eq!(
+        request.header("x-oss-copy-source-if-match"),
+        Some("\"SRC\"")
+    );
+    assert_eq!(request.header("content-length"), Some("0"));
+    assert!(request.body.is_empty());
+    let signed = sign_with(
+        request,
+        "PUT",
+        "/test-bucket/dst/multi%20part.bin",
+        &["content-length"],
+    );
+    assert_eq!(signed.authorization, request.authorization());
+}
+
+fn copy_part_result(etag: &str) -> String {
+    format!("<CopyPartResult><LastModified>2019-04-09T07:01:56.000Z</LastModified><ETag>{etag}</ETag></CopyPartResult>")
+}
+
+#[tokio::test]
+async fn upload_part_copy_requires_exact_content_range_echo_for_every_served_range() {
+    let body = copy_part_result("\"PARTETAG\"");
+    let headers = |range: Option<&'static str>| {
+        let mut headers = vec![("x-oss-request-id", "part-copy-range")];
+        if let Some(range) = range {
+            headers.push(("content-range", range));
+        }
+        headers
+    };
+    let server = mock(vec![
+        ok(&headers(Some("bytes 0-9/44")), &body),
+        ok(&headers(Some("bytes 0-8/44")), &body),
+        ok(&headers(None), &body),
+        ok(&headers(Some("bytes 0-9")), &body),
+        ok(&headers(Some("bytes 0-44/44")), &body),
+        ok(&headers(Some("garbage")), &body),
+        ok(&headers(Some("bytes 10-43/44")), &body),
+        ok(&headers(Some("bytes 10-42/44")), &body),
+    ])
+    .await;
+
+    macro_rules! assert_decode_unknown {
+        ($call:expr, $needle:literal) => {{
+            let error = $call.await.unwrap_err();
+            let unknown = error.unknown().expect("decode error");
+            assert_eq!(unknown.operation, oss_native_sdk::Operation::UploadPartCopy);
+            assert_eq!(unknown.phase, oss_native_sdk::UnknownPhase::Decode);
+            assert_eq!(unknown.http_status, Some(200));
+            assert!(unknown.may_have_applied);
+            assert!(
+                unknown.detail.contains($needle),
+                "detail {:?} lacks {:?}",
+                unknown.detail,
+                $needle
+            );
+        }};
+    }
+
+    let copied = server
+        .client
+        .upload_part_copy("bucket-ok", "dst", "upload", 1, "src", "object")
+        .source_range(0, Some(9))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(copied.etag.unwrap().as_str(), "\"PARTETAG\"");
+
+    assert_decode_unknown!(
+        server
+            .client
+            .upload_part_copy("bucket-ok", "dst", "upload", 1, "src", "object")
+            .source_range(0, Some(9))
+            .send(),
+        "does not echo"
+    );
+    // OSS may silently copy the whole object and omit Content-Range.
+    assert_decode_unknown!(
+        server
+            .client
+            .upload_part_copy("bucket-ok", "dst", "upload", 1, "src", "object")
+            .source_range(0, Some(9))
+            .send(),
+        "missing Content-Range"
+    );
+    // Missing total, end outside total, and a non-numeric header.
+    for _ in 0..3 {
+        assert_decode_unknown!(
+            server
+                .client
+                .upload_part_copy("bucket-ok", "dst", "upload", 1, "src", "object")
+                .source_range(0, Some(9))
+                .send(),
+            "malformed Content-Range"
+        );
+    }
+
+    let open_ended = server
+        .client
+        .upload_part_copy("bucket-ok", "dst", "upload", 1, "src", "object")
+        .source_range(10, None)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(open_ended.etag.unwrap().as_str(), "\"PARTETAG\"");
+
+    // Open-ended echo must end at total - 1.
+    assert_decode_unknown!(
+        server
+            .client
+            .upload_part_copy("bucket-ok", "dst", "upload", 1, "src", "object")
+            .source_range(10, None)
+            .send(),
+        "does not echo"
+    );
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 8);
+}
+
+#[tokio::test]
+async fn upload_part_copy_rejects_ambiguous_raw_content_range() {
+    let body = copy_part_result("\"PARTETAG\"");
+    for headers in [
+        &[("content-range", "bytes 0-\t9/44")][..],
+        &[
+            ("content-range", "bytes 0-9/44"),
+            ("Content-Range", "bytes 0-8/44"),
+        ],
+        &[
+            ("content-range", "bytes 0-9/44"),
+            ("content-range", "bytes 0-9/44"),
+        ],
+        &[("content-range", "bytes 0-9/44, bytes 0-8/44")],
+    ] {
+        let server = mock(vec![
+            ok(headers, &body),
+            ok(&[("content-range", "bytes 0-9/44")], &body),
+        ])
+        .await;
+        let error = server
+            .client
+            .upload_part_copy("bucket-ok", "dst", "upload", 1, "src", "object")
+            .source_range(0, Some(9))
+            .send()
+            .await
+            .expect_err(&format!("accepted Content-Range {headers:?}"));
+        let unknown = error.unknown().expect("decode error");
+        assert_eq!(unknown.operation, oss_native_sdk::Operation::UploadPartCopy);
+        assert_eq!(unknown.phase, oss_native_sdk::UnknownPhase::Decode);
+        assert_eq!(unknown.http_status, Some(200));
+        assert!(error.is_ambiguous_mutation());
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn upload_part_copy_whole_object_copy_does_not_require_content_range() {
+    let server = mock(vec![ok(
+        &[("x-oss-request-id", "part-copy-whole")],
+        &copy_part_result("\"WHOLEETAG\""),
+    )])
+    .await;
+    let copied = server
+        .client
+        .upload_part_copy("bucket-ok", "dst", "upload", 1, "src", "object")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(copied.etag.unwrap().as_str(), "\"WHOLEETAG\"");
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].header("x-oss-copy-source-range").is_none());
+}
+
+#[tokio::test]
+async fn upload_part_copy_requires_one_childless_valid_part_etag() {
+    for body in [
+        r#"<CopyPartResult><LastModified>2019-04-09T07:01:56.000Z</LastModified></CopyPartResult>"#,
+        r#"<CopyPartResult><ETag> </ETag></CopyPartResult>"#,
+        r#"<CopyPartResult><ETag><Nested>bad</Nested></ETag></CopyPartResult>"#,
+        r#"<CopyPartResult><ETag>"PART<Nested/>ETAG"</ETag></CopyPartResult>"#,
+        r#"<CopyPartResult><ETag>"FIRST"</ETag><ETag>"SECOND"</ETag></CopyPartResult>"#,
+        r#"<CopyPartResult><ETag>"FIRST"</ETag><ETag/></CopyPartResult>"#,
+    ] {
+        let server = mock(vec![
+            ok(&[("etag", "\"HEADER-ETAG-MUST-NOT-BE-USED\"")], body),
+            ok(&[], &copy_part_result("\"PARTETAG\"")),
+        ])
+        .await;
+        let error = server
+            .client
+            .upload_part_copy("bucket-ok", "dst", "upload", 1, "src", "object")
+            .send()
+            .await
+            .expect_err(body);
+        let unknown = error.unknown().expect("decode error");
+        assert_eq!(unknown.operation, oss_native_sdk::Operation::UploadPartCopy);
+        assert_eq!(unknown.phase, oss_native_sdk::UnknownPhase::Decode);
+        assert_eq!(unknown.http_status, Some(200));
+        assert!(error.is_ambiguous_mutation());
+        assert!(unknown.detail.contains("ETag"), "body {body:?}");
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn upload_part_copy_http_200_error_document_is_service_error_not_success() {
+    let body = r#"<Error><Code>InvalidArgument</Code><Message>bad copy source range</Message><RequestId>part-copy-error</RequestId></Error>"#;
+    let server = mock(vec![ok(&[("content-range", "bytes 0-9/44")], body)]).await;
+
+    let error = server
+        .client
+        .upload_part_copy("bucket-ok", "dst", "upload", 1, "src", "object")
+        .source_range(0, Some(9))
+        .send()
+        .await
+        .unwrap_err();
+    let service = error.service().expect("service error");
+    assert_eq!(service.http_status, 200);
+    assert!(service.is_code("InvalidArgument"));
+    assert_eq!(service.request_id.as_deref(), Some("part-copy-error"));
+    assert!(service.may_have_applied);
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn upload_part_copy_rejects_bad_range_and_version_before_sending() {
+    let server = mock(vec![]).await;
+    for result in [
+        server
+            .client
+            .upload_part_copy("bucket-ok", "dst", "upload", 1, "src", "object")
+            .source_range(9, Some(8))
+            .send()
+            .await,
+        server
+            .client
+            .upload_part_copy("bucket-ok", "dst", "upload", 1, "src", "object")
+            .source_version_id("bad\nversion")
+            .send()
+            .await,
+    ] {
+        assert!(matches!(result, Err(Error::InvalidInput(_))));
+    }
+    assert!(server.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn clean_restored_object_posts_signed_subresource_and_never_retries() {
+    let server = mock(vec![
+        response("200 OK", &[("x-oss-request-id", "clean-1")], ""),
+        response(
+            "409 Conflict",
+            &[
+                ("x-oss-request-id", "clean-2"),
+                ("content-type", "application/xml"),
+            ],
+            r#"<Error><Code>ArchiveRestoreNotFinished</Code><Message>not finished</Message><RequestId>clean-2</RequestId></Error>"#,
+        ),
+    ])
+    .await;
+
+    let cleaned = server
+        .client
+        .clean_restored_object("bucket-ok", "cold/object.bin")
+        .await
+        .unwrap();
+    assert_eq!(cleaned.bucket, "bucket-ok");
+    assert_eq!(cleaned.key, "cold/object.bin");
+    assert_eq!(cleaned.diagnostics.request_id.as_deref(), Some("clean-1"));
+
+    let error = server
+        .client
+        .clean_restored_object("bucket-ok", "cold/object.bin")
+        .await
+        .unwrap_err();
+    let service = error.service().unwrap();
+    assert_eq!(service.http_status, 409);
+    assert!(service.is_code("ArchiveRestoreNotFinished"));
+    assert!(!error.is_ambiguous_mutation());
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].method(), "POST");
+    assert_eq!(
+        requests[0].path(),
+        "/bucket-ok/cold/object.bin?cleanRestoredObject"
+    );
+    assert_eq!(requests[0].header("content-length"), Some("0"));
+    assert!(requests[0].body.is_empty());
+    let signed = sign_with(
+        &requests[0],
+        "POST",
+        "/bucket-ok/cold/object.bin",
+        &["content-length"],
+    );
+    assert_eq!(signed.authorization, requests[0].authorization());
+}
+
+#[tokio::test]
+async fn versioned_get_head_and_acl_send_version_id_and_expose_it() {
+    let acl_body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<AccessControlPolicy>
+  <Owner>
+    <ID>owner-1</ID>
+    <DisplayName>owner name</DisplayName>
+  </Owner>
+  <AccessControlList>
+    <Grant>public-read</Grant>
+  </AccessControlList>
+</AccessControlPolicy>"#;
+    let server = mock(vec![
+        response(
+            "200 OK",
+            &[("content-length", "3"), ("x-oss-version-id", "v+1/==")],
+            "abc",
+        ),
+        response("200 OK", &[("x-oss-version-id", "v+1/==")], ""),
+        ok(
+            &[
+                ("content-type", "application/xml"),
+                ("x-oss-version-id", "v+1/=="),
+            ],
+            acl_body,
+        ),
+    ])
+    .await;
+
+    let mut downloaded = server
+        .client
+        .get_object("bucket-ok", "dir/object.bin")
+        .version_id("v+1/==")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(downloaded.version_id.as_deref(), Some("v+1/=="));
+    while let Some(chunk) = downloaded.body.next().await {
+        chunk.unwrap();
+    }
+
+    let head = server
+        .client
+        .head_object("bucket-ok", "dir/object.bin")
+        .version_id("v+1/==")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.version_id.as_deref(), Some("v+1/=="));
+
+    let acl = server
+        .client
+        .get_object_acl("bucket-ok", "dir/object.bin")
+        .version_id("v+1/==")
+        .send()
+        .await
+        .unwrap();
+    // The response shape stays source-compatible: no response version_id.
+    assert_eq!(acl.acl, ObjectAcl::PublicRead);
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[0].path(),
+        "/bucket-ok/dir/object.bin?versionId=v%2B1%2F%3D%3D"
+    );
+    assert_eq!(
+        requests[1].path(),
+        "/bucket-ok/dir/object.bin?versionId=v%2B1%2F%3D%3D"
+    );
+    assert_eq!(
+        requests[2].path(),
+        "/bucket-ok/dir/object.bin?acl&versionId=v%2B1%2F%3D%3D"
+    );
+}
+
+#[tokio::test]
+async fn versioned_reads_reject_empty_or_control_version_ids_without_dispatch() {
+    let server = mock(vec![]).await;
+    for invalid in ["", "bad\nversion"] {
+        assert!(matches!(
+            server
+                .client
+                .get_object("bucket-ok", "object")
+                .version_id(invalid)
+                .send()
+                .await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            server
+                .client
+                .head_object("bucket-ok", "object")
+                .version_id(invalid)
+                .send()
+                .await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            server
+                .client
+                .get_object_acl("bucket-ok", "object")
+                .version_id(invalid)
+                .send()
+                .await,
+            Err(Error::InvalidInput(_))
+        ));
+    }
+    assert!(server.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn put_object_acl_sends_required_header_and_rejects_unknown_before_dispatch() {
+    let server = mock(vec![response(
+        "200 OK",
+        &[
+            ("x-oss-version-id", "v-acl"),
+            ("x-oss-request-id", "put-acl-1"),
+        ],
+        "",
+    )])
+    .await;
+
+    let result = server
+        .client
+        .put_object_acl("bucket-ok", "dir/object.bin", ObjectAcl::PublicReadWrite)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(result.version_id.as_deref(), Some("v-acl"));
+
+    assert!(matches!(
+        server
+            .client
+            .put_object_acl("bucket-ok", "object", ObjectAcl::Unknown)
+            .send()
+            .await,
+        Err(Error::InvalidInput(_))
+    ));
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method(), "PUT");
+    assert_eq!(requests[0].path(), "/bucket-ok/dir/object.bin?acl");
+    assert_eq!(
+        requests[0].header("x-oss-object-acl"),
+        Some("public-read-write")
+    );
+    assert_eq!(requests[0].header("content-length"), Some("0"));
+    let signed = sign_with(
+        &requests[0],
+        "PUT",
+        "/bucket-ok/dir/object.bin",
+        &["content-length"],
+    );
+    assert_eq!(signed.authorization, requests[0].authorization());
+}
+
+#[tokio::test]
+async fn get_object_tagging_parses_order_and_version_and_fails_closed() {
+    let body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Tagging>
+  <TagSet>
+    <Tag><Key>a</Key><Value>1</Value></Tag>
+    <Tag><Key>b</Key><Value>two words</Value></Tag>
+    <Tag><Key>empty</Key><Value></Value></Tag>
+  </TagSet>
+</Tagging>"#;
+    let server = mock(vec![
+        ok(
+            &[
+                ("content-type", "application/xml"),
+                ("x-oss-version-id", "v-tags"),
+            ],
+            body,
+        ),
+        ok(
+            &[("content-type", "application/xml")],
+            r#"<Tagging><TagSet><Tag><Value>1</Value></Tag></TagSet></Tagging>"#,
+        ),
+    ])
+    .await;
+
+    let tags = server
+        .client
+        .get_object_tagging("bucket-ok", "dir/object.bin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tags.version_id.as_deref(), Some("v-tags"));
+    assert_eq!(
+        tags.tags,
+        vec![
+            ObjectTag::new("a", "1"),
+            ObjectTag::new("b", "two words"),
+            ObjectTag::new("empty", ""),
+        ]
+    );
+
+    assert!(matches!(
+        server
+            .client
+            .get_object_tagging("bucket-ok", "dir/object.bin")
+            .send()
+            .await,
+        Err(Error::OutcomeUnknown(_))
+    ));
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests[0].method(), "GET");
+    assert_eq!(requests[0].path(), "/bucket-ok/dir/object.bin?tagging");
+    let signed = sign_with(&requests[0], "GET", "/bucket-ok/dir/object.bin", &[]);
+    assert_eq!(signed.authorization, requests[0].authorization());
+}
+
+#[tokio::test]
+async fn put_object_tagging_sends_exact_body_and_validates_before_dispatch() {
+    let server = mock(vec![response(
+        "200 OK",
+        &[
+            ("x-oss-version-id", "v-put-tags"),
+            ("x-oss-request-id", "put-tags-1"),
+        ],
+        "",
+    )])
+    .await;
+
+    let tags = vec![
+        ObjectTag::new("a key", "value +-=._:/"),
+        ObjectTag::new("empty", ""),
+    ];
+    let result = server
+        .client
+        .put_object_tagging("bucket-ok", "dir/object.bin", tags.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(result.version_id.as_deref(), Some("v-put-tags"));
+
+    let too_many = (0..11)
+        .map(|index| ObjectTag::new(format!("k{index}"), ""))
+        .collect();
+    assert!(matches!(
+        server
+            .client
+            .put_object_tagging("bucket-ok", "object", too_many)
+            .send()
+            .await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        server
+            .client
+            .put_object_tagging(
+                "bucket-ok",
+                "object",
+                vec![ObjectTag::new("dup", "1"), ObjectTag::new("dup", "2")],
+            )
+            .send()
+            .await,
+        Err(Error::InvalidInput(_))
+    ));
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method(), "PUT");
+    assert_eq!(requests[0].path(), "/bucket-ok/dir/object.bin?tagging");
+    assert_eq!(requests[0].header("content-type"), Some("application/xml"));
+    assert_eq!(
+        String::from_utf8(requests[0].body.clone()).unwrap(),
+        "<Tagging><TagSet><Tag><Key>a key</Key><Value>value +-=._:/</Value></Tag><Tag><Key>empty</Key><Value></Value></Tag></TagSet></Tagging>"
+    );
+    let signed = sign_with(
+        &requests[0],
+        "PUT",
+        "/bucket-ok/dir/object.bin",
+        &["content-length"],
+    );
+    assert_eq!(signed.authorization, requests[0].authorization());
+}
+
+#[tokio::test]
+async fn put_object_tagging_rejects_forbidden_alphabet_and_lengths() {
+    let server = mock(vec![]).await;
+    for tags in [
+        vec![ObjectTag::new("a&b", "ok")],
+        vec![ObjectTag::new("ok", "<v>")],
+        vec![ObjectTag::new("ok", ">v")],
+        vec![ObjectTag::new("对象", "tag")],
+        vec![ObjectTag::new("bad\u{1}", "tag")],
+        vec![ObjectTag::new("a", "\u{7f}")],
+        vec![ObjectTag::new("k".repeat(129), "ok")],
+        vec![ObjectTag::new("ok", "v".repeat(257))],
+    ] {
+        assert!(matches!(
+            server
+                .client
+                .put_object_tagging("bucket-ok", "object", tags.clone())
+                .send()
+                .await,
+            Err(Error::InvalidInput(_))
+        ));
+    }
+    let too_many = (0..11)
+        .map(|index| ObjectTag::new(format!("k{index}"), "ok"))
+        .collect();
+    assert!(matches!(
+        server
+            .client
+            .put_object_tagging("bucket-ok", "object", too_many)
+            .send()
+            .await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(server.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn put_object_tagging_preserves_spaces_and_boundary_lengths() {
+    let server = mock(vec![response(
+        "200 OK",
+        &[
+            ("x-oss-version-id", "v-put-tags-2"),
+            ("x-oss-request-id", "put-tags-2"),
+        ],
+        "",
+    )])
+    .await;
+    let boundary = vec![
+        ObjectTag::new("k".repeat(128), "v".repeat(256)),
+        ObjectTag::new("k  ey", "  spaced  value  "),
+    ];
+    let result = server
+        .client
+        .put_object_tagging("bucket-ok", "dir/object.bin", boundary.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(result.version_id.as_deref(), Some("v-put-tags-2"));
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let boundary_body = format!(
+        "<Tagging><TagSet><Tag><Key>{}</Key><Value>{}</Value></Tag><Tag><Key>k  ey</Key><Value>  spaced  value  </Value></Tag></TagSet></Tagging>",
+        "k".repeat(128),
+        "v".repeat(256)
+    );
+    assert_eq!(
+        String::from_utf8(requests[0].body.clone()).unwrap(),
+        boundary_body
+    );
+    let signed = sign_with(
+        &requests[0],
+        "PUT",
+        "/bucket-ok/dir/object.bin",
+        &["content-length"],
+    );
+    assert_eq!(signed.authorization, requests[0].authorization());
+}
+
+#[tokio::test]
+async fn delete_object_tagging_sends_no_body_and_parses_version() {
+    let server = mock(vec![response(
+        "204 No Content",
+        &[
+            ("x-oss-version-id", "v-del-tags"),
+            ("x-oss-request-id", "del-tags-1"),
+        ],
+        "",
+    )])
+    .await;
+
+    let result = server
+        .client
+        .delete_object_tagging("bucket-ok", "dir/object.bin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(result.version_id.as_deref(), Some("v-del-tags"));
+    assert_eq!(result.diagnostics.request_id.as_deref(), Some("del-tags-1"));
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests[0].method(), "DELETE");
+    assert_eq!(requests[0].path(), "/bucket-ok/dir/object.bin?tagging");
+    assert!(requests[0].body.is_empty());
+    assert!(requests[0].header("content-type").is_none());
+    let signed = sign_with(&requests[0], "DELETE", "/bucket-ok/dir/object.bin", &[]);
+    assert_eq!(signed.authorization, requests[0].authorization());
+}
+
+#[tokio::test]
+async fn get_symlink_requires_target_and_parses_headers() {
+    let server = mock(vec![
+        ok(
+            &[
+                ("x-oss-symlink-target", "dir%2Ftarget%20a.jpg"),
+                ("etag", "\"LINKETAG\""),
+                ("last-modified", "Tue, 09 Apr 2019 06:50:48 GMT"),
+                ("x-oss-version-id", "v-link"),
+                ("x-oss-meta-name", "demo"),
+                ("x-oss-request-id", "get-link-1"),
+            ],
+            "",
+        ),
+        ok(&[("x-oss-request-id", "get-link-2")], ""),
+    ])
+    .await;
+
+    let link = server
+        .client
+        .get_symlink("bucket-ok", "dir/link.jpg")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(link.target, "dir/target a.jpg");
+    assert_eq!(link.etag.unwrap().as_str(), "\"LINKETAG\"");
+    assert_eq!(
+        link.last_modified.as_deref(),
+        Some("Tue, 09 Apr 2019 06:50:48 GMT")
+    );
+    assert_eq!(link.version_id.as_deref(), Some("v-link"));
+    assert_eq!(link.metadata.get("name").map(String::as_str), Some("demo"));
+
+    assert!(matches!(
+        server
+            .client
+            .get_symlink("bucket-ok", "dir/link.jpg")
+            .send()
+            .await,
+        Err(Error::OutcomeUnknown(_))
+    ));
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests[0].method(), "GET");
+    assert_eq!(requests[0].path(), "/bucket-ok/dir/link.jpg?symlink");
+    let signed = sign_with(&requests[0], "GET", "/bucket-ok/dir/link.jpg", &[]);
+    assert_eq!(signed.authorization, requests[0].authorization());
+}
+
+#[tokio::test]
+async fn put_symlink_sends_signed_headers_and_rejects_invalid_input_locally() {
+    let server = mock(vec![response(
+        "200 OK",
+        &[
+            ("etag", "\"LINKETAG\""),
+            ("x-oss-version-id", "v-put-link"),
+            ("x-oss-request-id", "put-link-1"),
+        ],
+        "",
+    )])
+    .await;
+
+    let result = server
+        .client
+        .put_symlink("bucket-ok", "dir/link.jpg", "dir/target a.jpg")
+        .object_acl(ObjectAcl::PublicRead)
+        .storage_class(StorageClass::ColdArchive)
+        .metadata(BTreeMap::from([("name".into(), "demo".into())]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(result.etag.unwrap().as_str(), "\"LINKETAG\"");
+    assert_eq!(result.version_id.as_deref(), Some("v-put-link"));
+
+    assert!(matches!(
+        server
+            .client
+            .put_symlink("bucket-ok", "link", "target")
+            .object_acl(ObjectAcl::Unknown)
+            .send()
+            .await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        server
+            .client
+            .put_symlink("bucket-ok", "link", "")
+            .send()
+            .await,
+        Err(Error::InvalidInput(_))
+    ));
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method(), "PUT");
+    assert_eq!(requests[0].path(), "/bucket-ok/dir/link.jpg?symlink");
+    assert_eq!(
+        requests[0].header("x-oss-symlink-target"),
+        Some("dir%2Ftarget%20a.jpg")
+    );
+    assert_eq!(requests[0].header("x-oss-forbid-overwrite"), Some("true"));
+    assert_eq!(requests[0].header("x-oss-object-acl"), Some("public-read"));
+    assert_eq!(
+        requests[0].header("x-oss-storage-class"),
+        Some("ColdArchive")
+    );
+    assert_eq!(requests[0].header("x-oss-meta-name"), Some("demo"));
+    assert_eq!(requests[0].header("content-length"), Some("0"));
+    let signed = sign_with(
+        &requests[0],
+        "PUT",
+        "/bucket-ok/dir/link.jpg",
+        &["content-length"],
+    );
+    assert_eq!(signed.authorization, requests[0].authorization());
 }

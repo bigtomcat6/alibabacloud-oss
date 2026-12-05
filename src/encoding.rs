@@ -77,6 +77,25 @@ pub(crate) fn check_key_marker(marker: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate an opaque `versionId` or `version-id-marker` query value.
+///
+/// Version ids are service-generated opaque strings, not object keys or paths.
+/// They are always sent as query values and percent-encoded, so `/`, `+`, and
+/// `=` are allowed. Only the unsafe gaps are rejected: empty values, ASCII
+/// controls, and an excessive length. The value is otherwise retained exactly.
+pub(crate) fn check_version_id(version_id: &str) -> Result<(), String> {
+    if version_id.is_empty() {
+        return Err("version id must not be empty".into());
+    }
+    if version_id.len() > 1024 {
+        return Err("version id must be at most 1024 bytes".into());
+    }
+    if version_id.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+        return Err("version id must not contain control characters".into());
+    }
+    Ok(())
+}
+
 /// Validate an object key (or copy source key).
 ///
 /// Raw keys are accepted (including spaces, `+`, `%`, and UTF-8) except for the
@@ -157,7 +176,33 @@ pub(crate) fn check_prefix(prefix: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate a listing `prefix` for a native listing that always requests
+/// `encoding-type=url`.
+///
+/// The official ListObjects and ListObjectVersions contract explicitly permits
+/// a `delimiter`, `marker`, or `prefix` containing characters XML 1.0 cannot
+/// represent (for example `U+0001`) when `encoding-type` is specified: the
+/// request value is percent-encoded and OSS URL-encodes the echoed `Prefix`,
+/// `Delimiter`, `Marker`, `NextMarker`, and `Key`, so those values round-trip.
+/// This check therefore keeps the documented 1023-byte bound and the
+/// leading-slash path ambiguity but does not reject control characters. It is
+/// deliberately separate from [`check_prefix`] so ListObjectsV2 keeps its
+/// existing validation.
+pub(crate) fn check_encoded_prefix(prefix: &str) -> Result<(), String> {
+    if prefix.len() > 1023 {
+        return Err("prefix must be at most 1023 bytes".into());
+    }
+    if prefix.starts_with('/') {
+        return Err("prefix must not start with '/'".into());
+    }
+    Ok(())
+}
+
 /// Validate `max-keys` / `max-uploads`: 1..=1000.
+///
+/// OSS documents `max-keys` for both native listings as "greater than 0 and
+/// less than or equal to 1000", so `0` is not a legitimate request and is
+/// rejected before any request is sent.
 pub(crate) fn check_max_keys(max_keys: u32) -> Result<(), String> {
     if !(1..=1000).contains(&max_keys) {
         return Err("max_keys must be within 1..=1000".into());
@@ -294,6 +339,9 @@ pub(crate) fn md5(input: &[u8]) -> [u8; 16] {
     }
     padded.extend_from_slice(&bit_len.to_le_bytes());
 
+    // Pre-existing MD5 implementation uses constant-size chunks; as_chunks
+    // is unavailable on older Rust so we keep chunks_exact.
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     for chunk in padded.chunks_exact(64) {
         let mut words = [0u32; 16];
         for (index, word) in words.iter_mut().enumerate() {
@@ -501,6 +549,13 @@ mod tests {
         assert!(check_prefix("dir/").is_ok());
         assert!(check_prefix("/abs").is_err());
         assert!(check_prefix("bad\nprefix").is_err());
+        // The native ListObjects/ListObjectVersions path always requests
+        // encoding-type=url, so XML-1.0-inexpressible characters are allowed.
+        assert!(check_encoded_prefix("bad\nprefix").is_ok());
+        assert!(check_encoded_prefix("ctl\u{1}%2F").is_ok());
+        assert!(check_encoded_prefix(&"p".repeat(1023)).is_ok());
+        assert!(check_encoded_prefix(&"p".repeat(1024)).is_err());
+        assert!(check_encoded_prefix("/abs").is_err());
         assert!(check_bucket_marker("").is_err());
         assert!(check_bucket_marker("bucket-ok").is_ok());
         assert!(check_bucket_marker("bad\tmarker").is_err());
@@ -508,6 +563,11 @@ mod tests {
         assert!(check_key_marker("part\nname").is_ok());
         assert!(check_key_marker(&"k".repeat(1023)).is_ok());
         assert!(check_key_marker(&"k".repeat(1024)).is_err());
+        assert!(check_version_id("").is_err());
+        assert!(check_version_id("CAEQ+abc/def=").is_ok());
+        assert!(check_version_id("bad\nid").is_err());
+        assert!(check_version_id(&"v".repeat(1024)).is_ok());
+        assert!(check_version_id(&"v".repeat(1025)).is_err());
         assert!(check_max_keys(0).is_err());
         assert!(check_max_keys(1000).is_ok());
         assert!(check_max_keys(1001).is_err());

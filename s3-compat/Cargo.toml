@@ -1,0 +1,27 @@
+[package]
+name = "oss-s3-compat"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94.1"
+publish = false
+license = "Apache-2.0"
+description = "Explicit S3 configuration for the official AWS Rust SDK, with a narrow Alibaba Cloud OSS preset."
+
+[dependencies]
+aws-sdk-s3 = { version = "=1.163.0", default-features = false, features = [
+    "default-https-client",
+    "http-1x",
+    "rt-tokio",
+    "rustls",
+] }
+aws-smithy-runtime-api = { version = "1.22.1", features = ["client"] }
+url = "2"
+
+[dev-dependencies]
+aws-smithy-http-client = { version = "1.5.3", features = ["test-util"] }
+aws-smithy-runtime-api = { version = "1.22.1", features = ["client", "http-1x"] }
+bytes = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+
+[profile.test]
+debug = 0
