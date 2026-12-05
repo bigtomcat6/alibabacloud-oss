@@ -5,39 +5,107 @@ REST API**, using the official OSS V4 request signature
 (`OSS4-HMAC-SHA256`).
 
 This is deliberately **not** an S3 client and not a general-purpose OSS SDK.
-It exists to serve one application's upload/copy/multipart and browser
-read/delete/restore/ACL-read workflow, with an emphasis on unambiguous failure
-semantics over breadth.
+It exists to serve one application's upload/copy/multipart, browser
+read/delete/restore/ACL, and bounded bucket-management workflows, with an
+emphasis on unambiguous failure semantics over breadth.
 
-- Crate: `oss-native-sdk` (v0.1.0 extended with Task 1 and the read-only
-  `GetObjectAcl`, `publish = false`)
+- Crate: `oss-native-sdk` (v0.2.0; 58 typed operations: 28 in the existing
+  object/service table (26 Object-family plus `ListBuckets` and
+  `GetBucketVersioning`) and 30 bucket/region management operations;
+  `publish = false`)
 - License: Apache-2.0
+- Release notes: [`CHANGELOG.md`](CHANGELOG.md) (native `0.2.0`, S3 facade
+  `0.1.0`; not published to a registry)
 - Scope contract: [`docs/api-coverage.md`](docs/api-coverage.md)
+- Separate S3 surface: [`s3-compat/`](s3-compat/README.md) is an independently
+  buildable `oss-s3-compat` crate pinned to `aws-sdk-s3 = 1.163.0`. The root
+  crate does not depend on it or reexport it. Its tests wire-assert only the
+  exact subset named in its README; no live OSS request or cloud validation is
+  claimed.
 
 ## What is covered
 
 | Operation | Method / path | Notes |
 |---|---|---|
 | `PutObject` | `PUT /{key}` | bytes or known-length stream |
-| `HeadObject` | `HEAD /{key}` | metadata, opt-in exact replay via `send_with_copy_metadata()`, restore state, no body |
+| `HeadObject` | `HEAD /{key}` | metadata, optional `versionId`, opt-in exact replay via `send_with_copy_metadata()`, restore state, no body |
 | `CopyObject` | `PUT /{key}` + `x-oss-copy-source` | same or cross bucket; opt-in exact metadata replay; typed `x-oss-object-acl` |
 | `InitiateMultipartUpload` | `POST /{key}?uploads` | returns upload id |
 | `UploadPart` | `PUT /{key}?partNumber&uploadId` | bytes or known-length stream |
 | `ListParts` | `GET /{key}?uploadId` | marker pagination |
 | `CompleteMultipartUpload` | `POST /{key}?uploadId` | explicit part list |
 | `AbortMultipartUpload` | `DELETE /{key}?uploadId` | |
-| `GetBucketVersioning` | `GET /?versioning` | the only Bucket control-plane call |
+| `GetBucketVersioning` | `GET /?versioning` | read-only status; `PutBucketVersioning` is in the bucket/region table |
 | `ListBuckets` | `GET /` | service-level; prefix/marker/max-keys |
 | `ListObjectsV2` | `GET /{bucket}?list-type=2` | prefix/delimiter/token/start-after |
-| `GetObject` | `GET /{key}` | streamed body; `Range`/`If-Match` |
-| `GetObjectAcl` | `GET /{key}?acl` | read-only; current version; `default` ≠ `private` |
+| `GetObject` | `GET /{key}` | streamed body; `Range`/`If-Match`; optional `versionId` |
+| `GetObjectAcl` | `GET /{key}?acl` | read-only; optional `versionId`; `default` ≠ `private` |
 | `DeleteObject` | `DELETE /{key}` | |
 | `DeleteMultipleObjects` | `POST /?delete` | 1-1000 keys; exact `Content-MD5` |
 | `RestoreObject` | `POST /{key}?restore` | days 1-365; optional tier |
 | `ListMultipartUploads` | `GET /?uploads` | both pagination cursors |
+| `GetObjectMeta` | `HEAD /{key}?objectMeta` | metadata-only read; never content; supports optional `versionId` query |
+| `ListObjects` | `GET /` (bucket-level) | legacy marker pagination: `marker`, `prefix`, `delimiter`, `max-keys`; always requests `encoding-type=url`; returns current object versions only; no delete markers or versions listed |
+| `ListObjectVersions` | `GET /?versions` | version listing with both cursors: `key-marker` and `version-id-marker`; returns `Version` and `DeleteMarker` entries interleaved in document order; always requests `encoding-type=url` |
+| `UploadPartCopy` | `PUT /{key}?partNumber&uploadId` + `x-oss-copy-source` | server-side part copy; source range/version/ETag; requires the exact `Content-Range` echo for ranged copies |
+| `PutObjectAcl` | `PUT /{key}?acl` | typed `x-oss-object-acl`; current version; `ObjectAcl::Unknown` rejected locally |
+| `GetObjectTagging` | `GET /{key}?tagging` | typed tag set; exposes the response `x-oss-version-id`; no `versionId` request |
+| `PutObjectTagging` | `PUT /{key}?tagging` | typed tag set; at most 10 tags, local alphabet/length/duplicate-key validation |
+| `DeleteObjectTagging` | `DELETE /{key}?tagging` | removes all object tags; no `versionId` request |
+| `GetSymlink` | `GET /{key}?symlink` | typed target/ETag/last-modified/metadata; the target is percent-decoded |
+| `PutSymlink` | `PUT /{key}?symlink` | typed target, ACL, storage class, metadata; forbids overwrite by default; `Enabled`/`Suspended` versioning makes that header ineffective |
+| `CleanRestoredObject` | `POST /{key}?cleanRestoredObject` | ends a restored copy; never deletes the object or version |
 
-Any operation not in that table is out of scope. See `docs/api-coverage.md` for the
-operation-level contract and the explicitly non-promised surface.
+### Bucket and region operations
+
+The 30 bucket/region operations are closed, typed methods. Every `Put*` call
+replaces the whole configuration; every `Get*` read and `DescribeRegions` is
+read-only. `PutBucket` can modify metadata when repeated, and `DeleteBucket`
+never empties a bucket.
+
+| Family | Operations | Notes |
+|---|---|---|
+| Region discovery | `DescribeRegions` | optional `regions` filter; typed region endpoints are reported, never routed to |
+| Bucket basics | `PutBucket`, `DeleteBucket`, `GetBucketInfo`, `GetBucketLocation`, `GetBucketStat` | create/delete/info/location/stat; `PutBucket` accepts storage class, redundancy, ACL, resource group; `DeleteBucket` requires an empty bucket; `GetBucketInfo`/`GetBucketStat` expose a typed subset of documented fields |
+| Bucket ACL | `GetBucketAcl`, `PutBucketAcl` | typed grant; `Unknown` is retained on read and rejected on write |
+| Bucket versioning | `PutBucketVersioning` | `Enabled`/`Suspended` request values only |
+| Lifecycle | `GetBucketLifecycle`, `PutBucketLifecycle`, `DeleteBucketLifecycle` | full replacement; typed common rule fields; 1..=1000 rules; unmodeled read elements fail closed; same-action overlap is an explicit opt-in |
+| CORS | `GetBucketCors`, `PutBucketCors`, `DeleteBucketCors` | full replacement; 1..=20 rules; wildcard and header validation |
+| Logging | `GetBucketLogging`, `PutBucketLogging`, `DeleteBucketLogging` | typed target bucket, prefix, and optional role; never writes logs itself |
+| Default encryption | `GetBucketEncryption`, `PutBucketEncryption`, `DeleteBucketEncryption` | one typed rule; AES256/KMS/SM4 with KMS key/data-encryption relationships validated |
+| Bucket tags | `GetBucketTags`, `PutBucketTags`, `DeleteBucketTags` | full replacement; 1..=20 tags; 64-byte keys, 128-byte values, unique keys |
+| Bucket policy | `GetBucketPolicy`, `PutBucketPolicy`, `DeleteBucketPolicy` | **raw validated JSON, not a typed policy model**: 16 KiB total and 4095-byte field limits |
+| Block Public Access | `GetBucketPublicAccessBlock`, `PutBucketPublicAccessBlock`, `DeleteBucketPublicAccessBlock` | models the single `BlockPublicAccess` boolean; no `Default`, so the setting is always explicit; disabling/deleting can let existing public grants take effect |
+
+The bucket ACL, versioning, lifecycle, CORS, logging, encryption, tags, and
+Block Public Access payloads use typed models. The bucket policy is the
+deliberate exception: `GetBucketPolicy` returns the exact UTF-8 JSON document
+and `PutBucketPolicy` accepts a JSON string validated locally (object root,
+string `Version`, `Statement` array with `Allow`/`Deny`, 16 KiB total, 4095-byte
+fields); it is not parsed into a typed policy AST. Lifecycle models the common
+documented fields but is not a full model: `GetBucketLifecycle` fails closed on
+unmodeled rule elements (including the legacy absolute `Date`) instead of
+silently dropping them, because `PutBucketLifecycle` replaces the whole
+configuration and a lossy read-then-PUT could delete actions. A read-only
+`AtimeBase` annotation is the sole intentional exception. The overlap header
+`x-oss-allow-same-action-overlap` is opt-in via
+`put_bucket_lifecycle_allow_same_action_overlap`; the default call omits it. It
+validates 1..=1000 rules, <=100 `Not` filters, 1023-byte prefixes,
+256-character rule IDs, tag limits, and date/size constraints before sending.
+`GetBucketInfo` and `GetBucketStat` expose typed subsets rather than every
+documented element. `DescribeRegions` records endpoints but never routes to them.
+
+`PublicAccessBlockConfiguration` has no `Default`: blocking public access is an
+explicit decision, and `new(false)` (or deleting the bucket-level block) can let
+existing bucket ACL, bucket policy, or object ACL grants take effect again,
+especially when no account-level block is enabled. Review those grants first.
+
+Every typed operation has an exhaustive `Operation` variant. The 30 new
+bucket/region variants were added to `Operation`, its `as_str` match, and its
+`may_mutate` match (18 mutating, 12 read-only).
+
+Any operation not in these tables is out of scope. See `docs/api-coverage.md`
+for the operation-level contract and the explicitly non-promised surface.
 
 ## Quick start
 
@@ -207,16 +275,16 @@ can render those fields.
 
 ### Safe-by-default overwrite protection, with an explicit opt-out
 
-`PutObject` and `CompleteMultipartUpload` send the signed
+`PutObject`, `CompleteMultipartUpload`, and `PutSymlink` send the signed
 `x-oss-forbid-overwrite: true` header by default, so a key collision fails with
 `409 FileAlreadyExists` instead of silently clobbering data. Call
-`.allow_overwrite()` to opt into normal OSS overwrite semantics.
+`.allow_overwrite()` to opt into normal OSS overwrite semantics where offered.
 
 Important, documented OSS limitation exposed rather than hidden:
 
 - `x-oss-forbid-overwrite` is honored **only** on a bucket that has **never**
   enabled versioning. If versioning is `Enabled` or `Suspended`, OSS ignores the
-  header and the write may overwrite.
+  header and the write (including a symlink) may overwrite.
 - The header has a documented QPS cost; OSS asks high-throughput users
   (QPS > 1000) to contact support.
 - The caller must preflight `GetBucketVersioning`, confirm the bucket has never
@@ -308,8 +376,9 @@ exposed but not recomputed by the SDK. Non-2xx responses are read and classified
 before any stream is returned, so `403 InvalidObjectState` is a normal service
 error, not a broken stream.
 
-`GetObjectAcl` is a read-only `GET /{key}?acl` of the current version; it does
-not send `versionId`. OSS documents HTTP 200 for it, so any other 2xx response
+`GetObjectAcl` is a read-only `GET /{key}?acl` of the current version by
+default; `GetObjectAcl::version_id()` adds the optional `versionId` query for a
+historical version. OSS documents HTTP 200 for it, so any other 2xx response
 is a decode error carrying the actual status. The four documented `Grant`
 values stay distinct, so `default` (the object inherits the bucket ACL) is
 never presented as `private`. An unrecognized `Grant` becomes
@@ -366,7 +435,14 @@ Responses expose the fields this workflow needs: ETags with their quotes
 preserved, storage class (including `ColdArchive` and `DeepColdArchive`),
 optional decimal `u64` CRC64, content length, version ids, encryption, and
 request diagnostics. Obscure options and headers are intentionally not modeled;
-adding them later is additive.
+adding them later is additive. Bucket/region configuration is typed except the
+bucket policy, which stays an opaque, locally validated JSON document because
+its statements are service-defined. Lifecycle models common documented fields
+but is not a full lifecycle model: unmodeled GET rule elements (including the
+legacy absolute `Date`) fail closed rather than being dropped, because a later
+replacement PUT would delete them; same-action overlap is explicit opt-in.
+`GetBucketInfo` and `GetBucketStat` return typed subsets, not every documented
+field.
 
 ### Transport
 
@@ -424,13 +500,39 @@ Tests are hermetic:
   encryption headers, another algorithm, any data-encryption header, and any
   raw/parsed mismatch (trimming-only matches, internal-control filtering, or
   parser-cap truncation). Ordinary `send()` remains unchanged.
+- v0.2 read/traversal batch adds exact signed wire checks for `GetObjectMeta`
+  (including optional `versionId`), `ListObjects` V1 legacy pagination, and
+  `ListObjectVersions` with both cursors and explicit delete-marker
+  differentiation; empty/final pages, malformed entries, invalid filters
+  rejected before sending, and representative read failures.
+- The object-subresource batch adds exact signed checks for `UploadPartCopy`
+  (including ranged `Content-Range` echo), `PutObjectAcl`, object tagging,
+  symlinks, `CleanRestoredObject`, and `versionId` on Get/Head/ACL reads.
+- The bucket/region batch adds 22 loopback tests (`tests/bucket.rs`) asserting
+  each signed method/path/subresource/body and the typed get/put/delete round
+  trips for ACL, versioning, lifecycle, CORS, logging, encryption, tags, policy,
+  and Block Public Access; invalid buckets are rejected before network I/O.
+  Lifecycle tests cover exact `Not` prefix bytes, fail-closed decode on
+  unmodeled/legacy `Date` elements, and explicit same-action-overlap opt-in.
+  The exhaustive `Operation` enum is updated alongside every new operation.
 
-No real credentials, no real OSS endpoint, and no billable request are used.
+The separate `s3-compat/` crate has its own hermetic tests; this crate does not
+run or count them. No real credentials, no real OSS endpoint, and no billable
+request are used.
 
 ## Out of scope
 
 Application policy - queues, SQLite, billing thresholds, lifecycle automation -
-does not belong in this crate. `ListObjects` (V1), `ListObjectVersions`,
-`UploadPartCopy`, `CleanRestoredObject`, version addressing, object ACL writes,
-bucket/cluster ACL and policy, and other object subresources are not
-implemented; see `docs/api-coverage.md`.
+does not belong in this crate. Remaining gaps include `AppendObject`,
+`SealAppendObject`, `SelectObject`, `CreateSelectObjectMeta`, `OptionObject`,
+`GetBucketPolicyStatus`, and bucket configuration families outside the table
+above (website, referer, replication/RTC, inventory, resource groups, WORM,
+access points, HTTPS/TLS, storage quota, overwrite config, request payment,
+access monitor, archive direct read, CNAME, image styles, metadata table
+configuration). S3 Control, S3 form POST, and full S3 compatibility are also out
+of scope; see `docs/api-coverage.md`. Version addressing is supported on
+`HeadObject`, `GetObject`, `GetObjectAcl`, and `GetObjectMeta`; only
+`UploadPartCopy` can select an explicit historical source version.
+`CopyObject` always copies the current source and only reports the copied
+version (`x-oss-copy-source-version-id`); other operations still use the
+current version.

@@ -7,9 +7,10 @@ use crate::client::{
     decode_unknown, header_string, Client, ObjectStream, PreparedRequest, UploadBody,
 };
 use crate::encoding::{
-    base64_encode, check_bucket_marker, check_delete_keys, check_key_marker, check_max_keys,
-    check_max_parts, check_part_number, check_prefix, check_restore_days, check_upload_id, md5,
-    percent_decode, percent_encode, validate_bucket, validate_key, ETag,
+    base64_encode, check_bucket_marker, check_delete_keys, check_encoded_prefix, check_key_marker,
+    check_max_keys, check_max_parts, check_part_number, check_prefix, check_restore_days,
+    check_upload_id, check_version_id, md5, percent_decode, percent_encode, validate_bucket,
+    validate_key, ETag,
 };
 use crate::error::{Diagnostics, Error, Operation};
 use crate::xml;
@@ -272,6 +273,144 @@ impl ListObjectsV2Response {
     }
 }
 
+/// Lightweight metadata returned by `GetObjectMeta`.
+///
+/// `GetObjectMeta` never returns object content. These are the documented OSS
+/// metadata response headers; any field OSS omits stays `None` and is never
+/// defaulted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GetObjectMetaResponse {
+    pub content_length: Option<u64>,
+    pub etag: Option<ETag>,
+    pub last_modified: Option<String>,
+    pub transition_time: Option<String>,
+    pub last_access_time: Option<String>,
+    pub sealed_time: Option<String>,
+    pub version_id: Option<String>,
+    pub diagnostics: Diagnostics,
+}
+
+/// Response of `ListObjects` (legacy `GetBucket`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListObjectsResponse {
+    pub bucket: String,
+    pub prefix: Option<String>,
+    pub marker: Option<String>,
+    /// Cursor for the next page. OSS returns a non-empty cursor whenever
+    /// `is_truncated` is true; a truncated page without one is a decode error,
+    /// so a caller that checks `is_truncated` always has a usable cursor.
+    pub next_marker: Option<String>,
+    pub delimiter: Option<String>,
+    pub max_keys: u32,
+    pub is_truncated: bool,
+    pub objects: Vec<ObjectSummary>,
+    pub common_prefixes: Vec<String>,
+    pub diagnostics: Diagnostics,
+}
+
+impl ListObjectsResponse {
+    /// Whether another page can be requested with [`next_marker`](Self::next_marker).
+    ///
+    /// A truncated response is guaranteed to carry a non-empty `next_marker`;
+    /// a malformed response without one is returned as a decode error instead
+    /// of `is_truncated = true` with no cursor.
+    pub fn has_more(&self) -> bool {
+        self.is_truncated
+    }
+}
+
+/// One non-delete-marker object version returned by `ListObjectVersions`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectVersion {
+    pub key: String,
+    pub version_id: Option<String>,
+    pub is_latest: Option<bool>,
+    pub last_modified: Option<String>,
+    pub etag: Option<ETag>,
+    pub size: Option<u64>,
+    pub storage_class: Option<StorageClass>,
+    pub restore_info: Option<RestoreInfo>,
+}
+
+/// One delete marker returned by `ListObjectVersions`.
+///
+/// Delete markers are not object versions; they are listed alongside them but
+/// carry no ETag, size, or storage class.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeleteMarker {
+    pub key: String,
+    pub version_id: Option<String>,
+    pub is_latest: Option<bool>,
+    pub last_modified: Option<String>,
+}
+
+/// One entry returned by `ListObjectVersions`, in the exact document order OSS
+/// returned it (newest to oldest per key).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ObjectVersionEntry {
+    Version(ObjectVersion),
+    DeleteMarker(DeleteMarker),
+}
+
+impl ObjectVersionEntry {
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Version(version) => &version.key,
+            Self::DeleteMarker(marker) => &marker.key,
+        }
+    }
+
+    pub fn version_id(&self) -> Option<&str> {
+        match self {
+            Self::Version(version) => version.version_id.as_deref(),
+            Self::DeleteMarker(marker) => marker.version_id.as_deref(),
+        }
+    }
+
+    pub fn is_delete_marker(&self) -> bool {
+        matches!(self, Self::DeleteMarker(_))
+    }
+}
+
+/// Response of a successful `ListObjectVersions`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListObjectVersionsResponse {
+    pub bucket: String,
+    pub prefix: Option<String>,
+    /// The key cursor echoed from the request.
+    pub key_marker: Option<String>,
+    /// The version-id cursor echoed from the request; `None` when it was not
+    /// sent or when OSS echoes an empty value (a page ending on a grouped
+    /// `CommonPrefixes` entry has no version to resume from).
+    pub version_id_marker: Option<String>,
+    /// Primary cursor for the next page. Always non-empty when `is_truncated`
+    /// is true; a truncated page without one is a decode error.
+    pub next_key_marker: Option<String>,
+    /// Secondary cursor for the next page. Optional: OSS may omit or echo an
+    /// empty value when the page ends with a grouped `CommonPrefixes` entry,
+    /// so a key-only resume using `next_key_marker` is correct and valid.
+    pub next_version_id_marker: Option<String>,
+    pub delimiter: Option<String>,
+    pub max_keys: u32,
+    pub is_truncated: bool,
+    /// Version and delete-marker entries in document order; versions and
+    /// delete markers are distinct variants and are never conflated.
+    pub entries: Vec<ObjectVersionEntry>,
+    pub common_prefixes: Vec<String>,
+    pub diagnostics: Diagnostics,
+}
+
+impl ListObjectVersionsResponse {
+    /// Whether another page can be requested.
+    ///
+    /// A truncated page always carries a non-empty `next_key_marker`; the
+    /// `next_version_id_marker` cursor is optional and may be absent, so a
+    /// page can require only the key cursor to resume.
+    pub fn has_more(&self) -> bool {
+        self.is_truncated
+    }
+}
+
 /// Response of a successful `GetObject` headers, with a streaming body.
 #[derive(Debug)]
 pub struct GetObjectResponse {
@@ -383,6 +522,14 @@ pub struct RestoreObjectResponse {
     /// Tier reported by `x-oss-object-restore-priority`, when present.
     pub priority: Option<RestoreTier>,
     pub version_id: Option<String>,
+    pub diagnostics: Diagnostics,
+}
+
+/// Response of a successful `CleanRestoredObject`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CleanRestoredObjectResponse {
+    pub bucket: String,
+    pub key: String,
     pub diagnostics: Diagnostics,
 }
 
@@ -841,9 +988,11 @@ impl HeadObjectResponse {
 
 /// Response of a successful `GetObjectAcl`.
 ///
-/// This reads the current object version; the SDK does not send `versionId`.
-/// The response deliberately does not implement `Default`, so a caller must
-/// handle `acl` explicitly.
+/// This reads the current object version by default, or the version selected
+/// with [`GetObjectAcl::version_id`]. The response deliberately does not
+/// implement `Default`, so a caller must handle `acl` explicitly. It does not
+/// repeat the response `x-oss-version-id`; the builder already selects the
+/// version to read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GetObjectAclResponse {
     pub acl: ObjectAcl,
@@ -852,6 +1001,79 @@ pub struct GetObjectAclResponse {
     pub raw_acl: Option<String>,
     pub owner_id: Option<String>,
     pub owner_display_name: Option<String>,
+    pub diagnostics: Diagnostics,
+}
+
+/// Response of a successful `PutObjectAcl`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PutObjectAclResponse {
+    /// `x-oss-version-id` when the bucket has versioning enabled.
+    pub version_id: Option<String>,
+    pub diagnostics: Diagnostics,
+}
+
+/// One key-value tag on an object.
+///
+/// `PutObjectTagging` validates against the documented REST alphabet: ASCII
+/// letters, digits, spaces, and `+ - = . _ : /`. Keys and values are at most
+/// 128 and 256 characters respectively; there can be at most 10 tags and
+/// keys must be unique. Spaces are preserved exactly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectTag {
+    pub key: String,
+    pub value: String,
+}
+
+impl ObjectTag {
+    pub fn new(key: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+}
+
+/// Response of a successful `GetObjectTagging`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GetObjectTaggingResponse {
+    /// Tags in the exact order the service returned them.
+    pub tags: Vec<ObjectTag>,
+    pub version_id: Option<String>,
+    pub diagnostics: Diagnostics,
+}
+
+/// Response of a successful `PutObjectTagging`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PutObjectTaggingResponse {
+    pub version_id: Option<String>,
+    pub diagnostics: Diagnostics,
+}
+
+/// Response of a successful `DeleteObjectTagging`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeleteObjectTaggingResponse {
+    pub version_id: Option<String>,
+    pub diagnostics: Diagnostics,
+}
+
+/// Response of a successful `GetSymlink`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GetSymlinkResponse {
+    /// The percent-decoded `x-oss-symlink-target` object key.
+    pub target: String,
+    pub etag: Option<ETag>,
+    pub last_modified: Option<String>,
+    pub version_id: Option<String>,
+    /// `x-oss-meta-*` values with the prefix removed.
+    pub metadata: BTreeMap<String, String>,
+    pub diagnostics: Diagnostics,
+}
+
+/// Response of a successful `PutSymlink`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PutSymlinkResponse {
+    pub etag: Option<ETag>,
+    pub version_id: Option<String>,
     pub diagnostics: Diagnostics,
 }
 
@@ -912,6 +1134,183 @@ fn parse_object_acl(
     })
 }
 
+/// Parse a native `GetObjectTagging` document.
+///
+/// The documented shape is exactly `Tagging/TagSet/Tag/{Key,Value}`. A
+/// missing TagSet, duplicate Key/Value, unexpected child, or empty Key is a
+/// decode error rather than an empty tag list: silently dropping tags would
+/// misrepresent the object.
+fn parse_object_tagging(
+    root: &xml::Node,
+    status: reqwest::StatusCode,
+    diagnostics: Diagnostics,
+) -> Result<Vec<ObjectTag>, Error> {
+    let fail = |detail: &'static str| {
+        decode_unknown(
+            Operation::GetObjectTagging,
+            Some(status),
+            diagnostics.clone(),
+            detail,
+        )
+    };
+    if root.name != "Tagging" {
+        return Err(fail("unexpected GetObjectTagging response document"));
+    }
+    if !root.text.trim().is_empty() {
+        return Err(fail("GetObjectTagging response has unexpected text"));
+    }
+    let tag_sets: Vec<&xml::Node> = root.children_named("TagSet").collect();
+    if tag_sets.len() != 1 || root.children.len() != 1 {
+        return Err(fail(
+            "GetObjectTagging response must contain exactly one TagSet",
+        ));
+    }
+    let tag_set = tag_sets[0];
+    if !tag_set.text.trim().is_empty() {
+        return Err(fail("GetObjectTagging TagSet has unexpected text"));
+    }
+    let mut tags = Vec::new();
+    for tag in &tag_set.children {
+        if tag.name != "Tag" {
+            return Err(fail("GetObjectTagging TagSet has an unexpected child"));
+        }
+        if !tag.text.trim().is_empty() || tag.children.len() > 2 {
+            return Err(fail("GetObjectTagging Tag has an unexpected shape"));
+        }
+        let keys: Vec<&xml::Node> = tag.children_named("Key").collect();
+        let values: Vec<&xml::Node> = tag.children_named("Value").collect();
+        if keys.len() != 1 || values.len() > 1 {
+            return Err(fail(
+                "GetObjectTagging Tag must contain one Key and at most one Value",
+            ));
+        }
+        if tag
+            .children
+            .iter()
+            .any(|child| child.name != "Key" && child.name != "Value")
+        {
+            return Err(fail("GetObjectTagging Tag has an unexpected child"));
+        }
+        if !keys[0].children.is_empty() {
+            return Err(fail("GetObjectTagging Tag Key has children"));
+        }
+        if keys[0].text.is_empty() {
+            return Err(fail("GetObjectTagging Tag Key is empty"));
+        }
+        let value = values.first().map(|value| value.text.clone());
+        if values
+            .first()
+            .is_some_and(|value| !value.children.is_empty())
+        {
+            return Err(fail("GetObjectTagging Tag Value has children"));
+        }
+        tags.push(ObjectTag {
+            key: keys[0].text.clone(),
+            value: value.unwrap_or_default(),
+        });
+    }
+    Ok(tags)
+}
+
+/// Validate a version id that is appended to the `x-oss-copy-source` header.
+///
+/// The value is not a query parameter here, so characters that could split
+/// the source expression (`?`, `#`) or break the header (whitespace) are
+/// rejected in addition to the normal opaque-version checks.
+fn check_copy_source_version(version_id: &str) -> Result<(), String> {
+    check_version_id(version_id)?;
+    if version_id
+        .bytes()
+        .any(|byte| byte.is_ascii_whitespace() || byte == b'?' || byte == b'#')
+    {
+        return Err("source version id contains characters unsafe for x-oss-copy-source".into());
+    }
+    Ok(())
+}
+
+/// Parse the `Content-Range` echo OSS documents for an `UploadPartCopy` with
+/// `x-oss-copy-source-range`: `bytes start-end/total`.
+///
+/// The range is inclusive and `end` must be inside the source object, so a
+/// bounded total is required and checked. `None` means a missing or malformed
+/// header, which the caller treats as a decode failure for a mutating request.
+fn parse_copy_part_content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let (unit, range_and_total) = value.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range, total) = range_and_total.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    if ![start, end, total]
+        .iter()
+        .all(|part| part.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return None;
+    }
+    let start = start.parse::<u64>().ok()?;
+    let end = end.parse::<u64>().ok()?;
+    let total = total.parse::<u64>().ok()?;
+    (total > 0 && start <= end && end < total).then_some((start, end, total))
+}
+
+/// The character set OSS documents for object tag keys and values: ASCII
+/// letters, digits, spaces, and `+ - = . _ : /`.
+///
+/// The REST reference lists exactly this alphabet, so controls, `&`, `<`, `>`,
+/// and non-ASCII code points (including Chinese) are rejected before dispatch
+/// rather than being escaped into a request OSS will refuse.
+fn is_object_tag_character(character: char) -> bool {
+    character.is_ascii_alphanumeric()
+        || character == ' '
+        || matches!(character, '+' | '-' | '=' | '.' | '_' | ':' | '/')
+}
+
+fn validate_object_tags(tags: &[ObjectTag]) -> Result<(), String> {
+    if tags.len() > 10 {
+        return Err("at most 10 object tags are allowed".into());
+    }
+    let mut seen = BTreeSet::new();
+    for tag in tags {
+        if tag.key.is_empty() {
+            return Err("object tag keys must not be empty".into());
+        }
+        if tag.key.chars().count() > 128 {
+            return Err("object tag keys must be at most 128 characters".into());
+        }
+        if tag.value.chars().count() > 256 {
+            return Err("object tag values must be at most 256 characters".into());
+        }
+        if !tag
+            .key
+            .chars()
+            .chain(tag.value.chars())
+            .all(is_object_tag_character)
+        {
+            return Err(
+                "object tag keys and values may contain only letters, digits, spaces, and +-=._:/"
+                    .into(),
+            );
+        }
+        if !seen.insert(tag.key.as_str()) {
+            return Err("object tag keys must be unique".into());
+        }
+    }
+    Ok(())
+}
+
+fn object_tagging_body(tags: &[ObjectTag]) -> Vec<u8> {
+    let mut body = String::from("<Tagging><TagSet>");
+    for tag in tags {
+        body.push_str("<Tag><Key>");
+        body.push_str(&escape_xml_text(&tag.key));
+        body.push_str("</Key><Value>");
+        body.push_str(&escape_xml_text(&tag.value));
+        body.push_str("</Value></Tag>");
+    }
+    body.push_str("</TagSet></Tagging>");
+    body.into_bytes()
+}
+
 /// Response of a successful `CopyObject`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CopyObjectResponse {
@@ -931,6 +1330,20 @@ pub struct InitiateMultipartUploadResponse {
     pub key: String,
     pub upload_id: String,
     pub server_side_encryption: Option<ServerSideEncryption>,
+    pub diagnostics: Diagnostics,
+}
+
+/// Response of a successful `UploadPartCopy`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UploadPartCopyResponse {
+    pub bucket: String,
+    pub key: String,
+    pub upload_id: String,
+    pub part_number: u32,
+    pub etag: Option<ETag>,
+    pub last_modified: Option<String>,
+    /// `x-oss-copy-source-version-id` for a versioned source.
+    pub source_version_id: Option<String>,
     pub diagnostics: Diagnostics,
 }
 
@@ -1128,19 +1541,116 @@ impl Client {
             client: self,
             bucket,
             key,
+            version_id: None,
         }
     }
 
-    /// Read the current version's object ACL.
+    /// Read an object ACL, optionally for a historical version.
     ///
     /// Read-only. `default` (inherits the bucket ACL) is kept distinct from
     /// `private`; an unmodeled `Grant` is surfaced as [`ObjectAcl::Unknown`],
-    /// never as `default`. The SDK does not send `versionId`.
+    /// never as `default`. The SDK reads the current version unless
+    /// [`GetObjectAcl::version_id`] is used.
     pub fn get_object_acl<'a>(&'a self, bucket: &'a str, key: &'a str) -> GetObjectAcl<'a> {
         GetObjectAcl {
             client: self,
             bucket,
             key,
+            version_id: None,
+        }
+    }
+
+    /// Replace the ACL of an object's current version.
+    ///
+    /// The ACL is required and must be a documented writable value. An
+    /// unmodeled [`ObjectAcl::Unknown`] is rejected before any request is
+    /// sent, so the literal `"unknown"` is never transmitted.
+    pub fn put_object_acl<'a>(
+        &'a self,
+        bucket: &'a str,
+        key: &'a str,
+        acl: ObjectAcl,
+    ) -> PutObjectAcl<'a> {
+        PutObjectAcl {
+            client: self,
+            bucket,
+            key,
+            acl,
+        }
+    }
+
+    /// Read the tags of an object's current version.
+    pub fn get_object_tagging<'a>(&'a self, bucket: &'a str, key: &'a str) -> GetObjectTagging<'a> {
+        GetObjectTagging {
+            client: self,
+            bucket,
+            key,
+        }
+    }
+
+    /// Replace all tags on an object's current version.
+    pub fn put_object_tagging<'a>(
+        &'a self,
+        bucket: &'a str,
+        key: &'a str,
+        tags: Vec<ObjectTag>,
+    ) -> PutObjectTagging<'a> {
+        PutObjectTagging {
+            client: self,
+            bucket,
+            key,
+            tags,
+        }
+    }
+
+    /// Delete all tags from an object's current version.
+    pub fn delete_object_tagging<'a>(
+        &'a self,
+        bucket: &'a str,
+        key: &'a str,
+    ) -> DeleteObjectTagging<'a> {
+        DeleteObjectTagging {
+            client: self,
+            bucket,
+            key,
+        }
+    }
+
+    /// Read the target of a symlink object's current version.
+    pub fn get_symlink<'a>(&'a self, bucket: &'a str, key: &'a str) -> GetSymlink<'a> {
+        GetSymlink {
+            client: self,
+            bucket,
+            key,
+        }
+    }
+
+    /// Create or replace a symlink object's current version.
+    ///
+    /// `target` is a raw object key and is percent-encoded into
+    /// `x-oss-symlink-target` as the REST reference requires. Overwrite is
+    /// refused by default; use [`PutSymlink::allow_overwrite`] to opt out.
+    ///
+    /// OSS honors `x-oss-forbid-overwrite` only when the bucket has never
+    /// enabled versioning: a bucket whose versioning is `Enabled` or
+    /// `Suspended` ignores it and replaces the symlink. Confirm that out of
+    /// band, for example with [`Client::get_bucket_versioning`]; this SDK does
+    /// not issue an implicit preflight request.
+    pub fn put_symlink<'a>(
+        &'a self,
+        bucket: &'a str,
+        key: &'a str,
+        target: &'a str,
+    ) -> PutSymlink<'a> {
+        PutSymlink {
+            client: self,
+            bucket,
+            key,
+            target,
+            forbid_overwrite: true,
+            object_acl: None,
+            storage_class: None,
+            metadata: BTreeMap::new(),
         }
     }
 
@@ -1215,6 +1725,34 @@ impl Client {
             upload_id,
             part_number,
             body: body.into(),
+        }
+    }
+
+    /// Copy an existing object's bytes into one multipart part.
+    ///
+    /// Source and destination must be in the same region. The SDK sends the
+    /// documented `x-oss-copy-source` path and never performs the copy as an
+    /// implicit retry.
+    pub fn upload_part_copy<'a>(
+        &'a self,
+        bucket: &'a str,
+        key: &'a str,
+        upload_id: &'a str,
+        part_number: u32,
+        source_bucket: &'a str,
+        source_key: &'a str,
+    ) -> UploadPartCopy<'a> {
+        UploadPartCopy {
+            client: self,
+            bucket,
+            key,
+            upload_id,
+            part_number,
+            source_bucket,
+            source_key,
+            source_version_id: None,
+            source_range: None,
+            source_etag_match: None,
         }
     }
 
@@ -1362,6 +1900,42 @@ impl Client {
         }
     }
 
+    /// Read only object metadata (`HEAD ...?objectMeta`) without content.
+    pub fn get_object_meta<'a>(&'a self, bucket: &'a str, key: &'a str) -> GetObjectMeta<'a> {
+        GetObjectMeta {
+            client: self,
+            bucket,
+            key,
+            version_id: None,
+        }
+    }
+
+    /// List objects in a bucket with legacy `marker`-based pagination.
+    pub fn list_objects<'a>(&'a self, bucket: &'a str) -> ListObjects<'a> {
+        ListObjects {
+            client: self,
+            bucket,
+            prefix: None,
+            marker: None,
+            delimiter: None,
+            max_keys: 100,
+        }
+    }
+
+    /// List all object versions (including delete markers) with both pagination
+    /// cursors.
+    pub fn list_object_versions<'a>(&'a self, bucket: &'a str) -> ListObjectVersions<'a> {
+        ListObjectVersions {
+            client: self,
+            bucket,
+            prefix: None,
+            key_marker: None,
+            version_id_marker: None,
+            delimiter: None,
+            max_keys: 100,
+        }
+    }
+
     /// Download an object as a stream.
     ///
     /// The success body is never buffered or parsed as XML. Error responses
@@ -1373,6 +1947,7 @@ impl Client {
             key,
             range: None,
             if_match: None,
+            version_id: None,
         }
     }
 
@@ -1416,6 +1991,35 @@ impl Client {
             days: None,
             tier: None,
         }
+    }
+
+    /// End the restored state of an Archive or Cold Archive object's current
+    /// version, releasing the temporary restored copy.
+    ///
+    /// This does not delete the object or a version; it only ends the restore.
+    /// A 409 `ArchiveRestoreFileStale` / `ArchiveRestoreNotFinished` response
+    /// is surfaced as a normal service error.
+    pub async fn clean_restored_object(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<CleanRestoredObjectResponse, Error> {
+        validate_bucket(Operation::CleanRestoredObject, bucket)?;
+        validate_key(Operation::CleanRestoredObject, key)?;
+        let mut request = PreparedRequest::new(
+            Operation::CleanRestoredObject,
+            Method::POST,
+            bucket,
+            Some(key),
+        );
+        request.query("cleanRestoredObject", None);
+        request.empty_success_body = true;
+        let success = self.execute(request).await?;
+        Ok(CleanRestoredObjectResponse {
+            bucket: bucket.to_owned(),
+            key: key.to_owned(),
+            diagnostics: success.diagnostics,
+        })
     }
 
     /// List in-progress multipart uploads in a bucket.
@@ -1523,18 +2127,32 @@ pub struct HeadObject<'a> {
     client: &'a Client,
     bucket: &'a str,
     key: &'a str,
+    version_id: Option<String>,
 }
 
 impl<'a> HeadObject<'a> {
+    /// Read a specific historical version via the optional `versionId` query
+    /// parameter. Omitted means the current version.
+    pub fn version_id(mut self, version_id: impl Into<String>) -> Self {
+        self.version_id = Some(version_id.into());
+        self
+    }
+
     fn prepared(&self) -> Result<PreparedRequest<'a>, Error> {
         validate_bucket(Operation::HeadObject, self.bucket)?;
         validate_key(Operation::HeadObject, self.key)?;
-        Ok(PreparedRequest::new(
+        let mut request = PreparedRequest::new(
             Operation::HeadObject,
             Method::HEAD,
             self.bucket,
             Some(self.key),
-        ))
+        );
+        if let Some(version_id) = &self.version_id {
+            check_version_id(version_id)
+                .map_err(|message| Error::invalid(Some(Operation::HeadObject), message))?;
+            request.query("versionId", Some(version_id.clone()));
+        }
+        Ok(request)
     }
 
     /// Send the request and return the ordinary response. The SDK never retries.
@@ -1580,6 +2198,63 @@ impl<'a> HeadObject<'a> {
     }
 }
 
+/// Builder for [`Client::get_object_meta`].
+#[must_use = "call .send().await to read the object metadata"]
+pub struct GetObjectMeta<'a> {
+    client: &'a Client,
+    bucket: &'a str,
+    key: &'a str,
+    version_id: Option<String>,
+}
+
+impl<'a> GetObjectMeta<'a> {
+    /// Ask for a specific historical version's metadata via the optional
+    /// `versionId` subresource parameter. Omitted means the current version.
+    pub fn version_id(mut self, version_id: impl Into<String>) -> Self {
+        self.version_id = Some(version_id.into());
+        self
+    }
+
+    /// Send the request. The SDK never retries.
+    ///
+    /// `GetObjectMeta` is a lightweight metadata read (`HEAD ...?objectMeta`).
+    /// It never returns object content. Response headers are the documented
+    /// metadata headers only; anything OSS omits stays `None`.
+    pub async fn send(self) -> Result<GetObjectMetaResponse, Error> {
+        validate_bucket(Operation::GetObjectMeta, self.bucket)?;
+        validate_key(Operation::GetObjectMeta, self.key)?;
+        if let Some(version_id) = &self.version_id {
+            check_version_id(version_id)
+                .map_err(|message| Error::invalid(Some(Operation::GetObjectMeta), message))?;
+        }
+        let mut request = PreparedRequest::new(
+            Operation::GetObjectMeta,
+            Method::HEAD,
+            self.bucket,
+            Some(self.key),
+        );
+        // `objectMeta` is a signed subresource sent as a bare parameter name.
+        request.query("objectMeta", None);
+        if let Some(version_id) = &self.version_id {
+            request.query("versionId", Some(version_id.clone()));
+        }
+        let success = self.client.execute(request).await?;
+        let headers = &success.headers;
+        Ok(GetObjectMetaResponse {
+            content_length: header_string(headers, "content-length")
+                .as_deref()
+                .and_then(parse_u64),
+            etag: parse_etag(header_string(headers, "etag").as_deref()),
+            last_modified: header_string(headers, "last-modified"),
+            transition_time: header_string(headers, "x-oss-transition-time"),
+            last_access_time: header_string(headers, "x-oss-last-access-time"),
+            sealed_time: header_string(headers, "x-oss-sealed-time"),
+            version_id: header_string(headers, "x-oss-version-id"),
+            diagnostics: success.diagnostics,
+        })
+    }
+}
+
 /// Parse the documented observation fields from a HEAD success.
 ///
 /// Shared by [`HeadObject::send`] and [`HeadObject::send_with_copy_metadata`]
@@ -1620,9 +2295,18 @@ pub struct GetObjectAcl<'a> {
     client: &'a Client,
     bucket: &'a str,
     key: &'a str,
+    version_id: Option<String>,
 }
 
 impl<'a> GetObjectAcl<'a> {
+    /// Read a specific historical version via the optional `versionId` query
+    /// parameter. Omitted means the current version. The response shape stays
+    /// unchanged and does not add a response version id.
+    pub fn version_id(mut self, version_id: impl Into<String>) -> Self {
+        self.version_id = Some(version_id.into());
+        self
+    }
+
     /// Send the request. The SDK never retries.
     pub async fn send(self) -> Result<GetObjectAclResponse, Error> {
         validate_bucket(Operation::GetObjectAcl, self.bucket)?;
@@ -1634,6 +2318,11 @@ impl<'a> GetObjectAcl<'a> {
             Some(self.key),
         );
         request.query("acl", None);
+        if let Some(version_id) = &self.version_id {
+            check_version_id(version_id)
+                .map_err(|message| Error::invalid(Some(Operation::GetObjectAcl), message))?;
+            request.query("versionId", Some(version_id.clone()));
+        }
         let success = self.client.execute(request).await?;
         if success.status != reqwest::StatusCode::OK {
             // OSS documents 200 for GetObjectACL. Any other 2xx status is an
@@ -1655,6 +2344,297 @@ impl<'a> GetObjectAcl<'a> {
             )
         })?;
         parse_object_acl(&root, success.status, diagnostics)
+    }
+}
+
+/// Builder for [`Client::put_object_acl`].
+#[must_use = "call .send().await to replace the object ACL"]
+pub struct PutObjectAcl<'a> {
+    client: &'a Client,
+    bucket: &'a str,
+    key: &'a str,
+    acl: ObjectAcl,
+}
+
+impl<'a> PutObjectAcl<'a> {
+    /// Send the request. The SDK never retries.
+    pub async fn send(self) -> Result<PutObjectAclResponse, Error> {
+        validate_bucket(Operation::PutObjectAcl, self.bucket)?;
+        validate_key(Operation::PutObjectAcl, self.key)?;
+        if self.acl == ObjectAcl::Unknown {
+            return Err(Error::invalid(
+                Some(Operation::PutObjectAcl),
+                "object ACL must be one of the documented writable values",
+            ));
+        }
+        let mut request = PreparedRequest::new(
+            Operation::PutObjectAcl,
+            Method::PUT,
+            self.bucket,
+            Some(self.key),
+        );
+        request.query("acl", None);
+        request.header("x-oss-object-acl", self.acl.as_str());
+        request.empty_success_body = true;
+        let success = self.client.execute(request).await?;
+        Ok(PutObjectAclResponse {
+            version_id: header_string(&success.headers, "x-oss-version-id"),
+            diagnostics: success.diagnostics,
+        })
+    }
+}
+
+/// Builder for [`Client::get_object_tagging`].
+#[must_use = "call .send().await to read object tags"]
+pub struct GetObjectTagging<'a> {
+    client: &'a Client,
+    bucket: &'a str,
+    key: &'a str,
+}
+
+impl<'a> GetObjectTagging<'a> {
+    /// Send the request. The SDK never retries.
+    pub async fn send(self) -> Result<GetObjectTaggingResponse, Error> {
+        validate_bucket(Operation::GetObjectTagging, self.bucket)?;
+        validate_key(Operation::GetObjectTagging, self.key)?;
+        let mut request = PreparedRequest::new(
+            Operation::GetObjectTagging,
+            Method::GET,
+            self.bucket,
+            Some(self.key),
+        );
+        request.query("tagging", None);
+        let success = self.client.execute(request).await?;
+        if success.status != reqwest::StatusCode::OK {
+            return Err(decode_unknown(
+                Operation::GetObjectTagging,
+                Some(success.status),
+                success.diagnostics.clone(),
+                "unexpected GetObjectTagging HTTP status",
+            ));
+        }
+        let diagnostics = success.diagnostics.clone();
+        let root = xml::parse(&success.body).map_err(|error| {
+            decode_unknown(
+                Operation::GetObjectTagging,
+                Some(success.status),
+                diagnostics.clone(),
+                error.message(),
+            )
+        })?;
+        let tags = parse_object_tagging(&root, success.status, diagnostics)?;
+        Ok(GetObjectTaggingResponse {
+            tags,
+            version_id: header_string(&success.headers, "x-oss-version-id"),
+            diagnostics: success.diagnostics,
+        })
+    }
+}
+
+/// Builder for [`Client::put_object_tagging`].
+#[must_use = "call .send().await to replace object tags"]
+pub struct PutObjectTagging<'a> {
+    client: &'a Client,
+    bucket: &'a str,
+    key: &'a str,
+    tags: Vec<ObjectTag>,
+}
+
+impl<'a> PutObjectTagging<'a> {
+    /// Send the request. The SDK never retries.
+    pub async fn send(self) -> Result<PutObjectTaggingResponse, Error> {
+        validate_bucket(Operation::PutObjectTagging, self.bucket)?;
+        validate_key(Operation::PutObjectTagging, self.key)?;
+        validate_object_tags(&self.tags)
+            .map_err(|message| Error::invalid(Some(Operation::PutObjectTagging), message))?;
+        let mut request = PreparedRequest::new(
+            Operation::PutObjectTagging,
+            Method::PUT,
+            self.bucket,
+            Some(self.key),
+        );
+        request.query("tagging", None);
+        request.header("content-type", "application/xml");
+        request.body(UploadBody::bytes(object_tagging_body(&self.tags)));
+        request.empty_success_body = true;
+        let success = self.client.execute(request).await?;
+        Ok(PutObjectTaggingResponse {
+            version_id: header_string(&success.headers, "x-oss-version-id"),
+            diagnostics: success.diagnostics,
+        })
+    }
+}
+
+/// Builder for [`Client::delete_object_tagging`].
+#[must_use = "call .send().await to delete object tags"]
+pub struct DeleteObjectTagging<'a> {
+    client: &'a Client,
+    bucket: &'a str,
+    key: &'a str,
+}
+
+impl<'a> DeleteObjectTagging<'a> {
+    /// Send the request. The SDK never retries.
+    pub async fn send(self) -> Result<DeleteObjectTaggingResponse, Error> {
+        validate_bucket(Operation::DeleteObjectTagging, self.bucket)?;
+        validate_key(Operation::DeleteObjectTagging, self.key)?;
+        let mut request = PreparedRequest::new(
+            Operation::DeleteObjectTagging,
+            Method::DELETE,
+            self.bucket,
+            Some(self.key),
+        );
+        request.query("tagging", None);
+        request.empty_success_body = true;
+        let success = self.client.execute(request).await?;
+        Ok(DeleteObjectTaggingResponse {
+            version_id: header_string(&success.headers, "x-oss-version-id"),
+            diagnostics: success.diagnostics,
+        })
+    }
+}
+
+/// Builder for [`Client::get_symlink`].
+#[must_use = "call .send().await to read the symlink target"]
+pub struct GetSymlink<'a> {
+    client: &'a Client,
+    bucket: &'a str,
+    key: &'a str,
+}
+
+impl<'a> GetSymlink<'a> {
+    /// Send the request. The SDK never retries.
+    pub async fn send(self) -> Result<GetSymlinkResponse, Error> {
+        validate_bucket(Operation::GetSymlink, self.bucket)?;
+        validate_key(Operation::GetSymlink, self.key)?;
+        let mut request = PreparedRequest::new(
+            Operation::GetSymlink,
+            Method::GET,
+            self.bucket,
+            Some(self.key),
+        );
+        request.query("symlink", None);
+        let success = self.client.execute(request).await?;
+        if success.status != reqwest::StatusCode::OK {
+            return Err(decode_unknown(
+                Operation::GetSymlink,
+                Some(success.status),
+                success.diagnostics.clone(),
+                "unexpected GetSymlink HTTP status",
+            ));
+        }
+        let target = success
+            .headers
+            .get("x-oss-symlink-target")
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| {
+                decode_unknown(
+                    Operation::GetSymlink,
+                    Some(success.status),
+                    success.diagnostics.clone(),
+                    "GetSymlink response is missing a valid x-oss-symlink-target",
+                )
+            })?;
+        let target = percent_decode(&target).map_err(|_| {
+            decode_unknown(
+                Operation::GetSymlink,
+                Some(success.status),
+                success.diagnostics.clone(),
+                "GetSymlink target is not valid percent-encoding",
+            )
+        })?;
+        Ok(GetSymlinkResponse {
+            target,
+            etag: parse_etag(header_string(&success.headers, "etag").as_deref()),
+            last_modified: header_string(&success.headers, "last-modified"),
+            version_id: header_string(&success.headers, "x-oss-version-id"),
+            metadata: collect_metadata(&success.headers),
+            diagnostics: success.diagnostics,
+        })
+    }
+}
+
+/// Builder for [`Client::put_symlink`].
+#[must_use = "call .send().await to create or replace the symlink"]
+pub struct PutSymlink<'a> {
+    client: &'a Client,
+    bucket: &'a str,
+    key: &'a str,
+    target: &'a str,
+    forbid_overwrite: bool,
+    object_acl: Option<ObjectAcl>,
+    storage_class: Option<StorageClass>,
+    metadata: BTreeMap<String, String>,
+}
+
+impl<'a> PutSymlink<'a> {
+    /// Allow replacing an existing object with the same key.
+    ///
+    /// Overwrite is refused by default. This setter only matters for a bucket
+    /// that has never enabled versioning, because OSS ignores
+    /// `x-oss-forbid-overwrite` when versioning is `Enabled` or `Suspended`.
+    /// The SDK does not check versioning or add any request: the caller must
+    /// confirm bucket state, for example with
+    /// [`Client::get_bucket_versioning`].
+    pub fn allow_overwrite(mut self) -> Self {
+        self.forbid_overwrite = false;
+        self
+    }
+
+    /// Set the symlink object ACL. [`ObjectAcl::Unknown`] is rejected before
+    /// any request is sent.
+    pub fn object_acl(mut self, acl: ObjectAcl) -> Self {
+        self.object_acl = Some(acl);
+        self
+    }
+
+    /// Set the symlink object's storage class.
+    pub fn storage_class(mut self, storage_class: StorageClass) -> Self {
+        self.storage_class = Some(storage_class);
+        self
+    }
+
+    /// Add `x-oss-meta-*` user metadata.
+    pub fn metadata(mut self, metadata: BTreeMap<String, String>) -> Self {
+        self.metadata = metadata;
+        self
+    }
+
+    /// Send the request. The SDK never retries.
+    pub async fn send(self) -> Result<PutSymlinkResponse, Error> {
+        validate_bucket(Operation::PutSymlink, self.bucket)?;
+        validate_key(Operation::PutSymlink, self.key)?;
+        validate_key(Operation::PutSymlink, self.target)?;
+        if matches!(self.object_acl, Some(ObjectAcl::Unknown)) {
+            return Err(Error::invalid(
+                Some(Operation::PutSymlink),
+                "object ACL must be one of the documented writable values",
+            ));
+        }
+        let mut request = PreparedRequest::new(
+            Operation::PutSymlink,
+            Method::PUT,
+            self.bucket,
+            Some(self.key),
+        );
+        request.query("symlink", None);
+        // The REST reference requires the target name to be URL-encoded; the
+        // official Python and Go V1 SDKs do the same (Go V2 currently omits it).
+        request.header("x-oss-symlink-target", percent_encode(self.target, false));
+        forbid_overwrite_header(&mut request, self.forbid_overwrite);
+        if let Some(acl) = self.object_acl {
+            request.header("x-oss-object-acl", acl.as_str());
+        }
+        storage_class_header(&mut request, self.storage_class);
+        user_metadata_headers(&mut request, &self.metadata);
+        request.empty_success_body = true;
+        let success = self.client.execute(request).await?;
+        Ok(PutSymlinkResponse {
+            etag: parse_etag(header_string(&success.headers, "etag").as_deref()),
+            version_id: header_string(&success.headers, "x-oss-version-id"),
+            diagnostics: success.diagnostics,
+        })
     }
 }
 
@@ -2028,6 +3008,182 @@ impl<'a> UploadPart<'a> {
                 .as_deref()
                 .and_then(parse_u64),
             server_side_encryption: parse_encryption(headers),
+            diagnostics: success.diagnostics,
+        })
+    }
+}
+
+/// Builder for [`Client::upload_part_copy`].
+#[must_use = "call .send().await to copy an existing object into the part"]
+pub struct UploadPartCopy<'a> {
+    client: &'a Client,
+    bucket: &'a str,
+    key: &'a str,
+    upload_id: &'a str,
+    part_number: u32,
+    source_bucket: &'a str,
+    source_key: &'a str,
+    source_version_id: Option<String>,
+    source_range: Option<(u64, Option<u64>)>,
+    source_etag_match: Option<ETag>,
+}
+
+impl<'a> UploadPartCopy<'a> {
+    /// Copy from a specific historical source version. The version id is
+    /// appended to `x-oss-copy-source` after `?versionId=`, matching the
+    /// official Go SDK.
+    pub fn source_version_id(mut self, version_id: impl Into<String>) -> Self {
+        self.source_version_id = Some(version_id.into());
+        self
+    }
+
+    /// Copy `bytes=start-end` (inclusive) or `bytes=start-` when `end` is
+    /// `None`. Omitted copies the whole source object.
+    pub fn source_range(mut self, start: u64, end: Option<u64>) -> Self {
+        self.source_range = Some((start, end));
+        self
+    }
+
+    /// Require `x-oss-copy-source-if-match` for the source ETag.
+    ///
+    /// This only guards the source; `UploadPartCopy` has no destination
+    /// compare-and-swap.
+    pub fn source_etag_match(mut self, etag: ETag) -> Self {
+        self.source_etag_match = Some(etag);
+        self
+    }
+
+    /// Send the request. The SDK never retries.
+    pub async fn send(self) -> Result<UploadPartCopyResponse, Error> {
+        validate_bucket(Operation::UploadPartCopy, self.bucket)?;
+        validate_key(Operation::UploadPartCopy, self.key)?;
+        validate_bucket(Operation::UploadPartCopy, self.source_bucket)?;
+        validate_key(Operation::UploadPartCopy, self.source_key)?;
+        check_upload_id(self.upload_id)
+            .map_err(|message| Error::invalid(Some(Operation::UploadPartCopy), message))?;
+        check_part_number(self.part_number)
+            .map_err(|message| Error::invalid(Some(Operation::UploadPartCopy), message))?;
+        if let Some((start, Some(end))) = self.source_range {
+            if end < start {
+                return Err(Error::invalid(
+                    Some(Operation::UploadPartCopy),
+                    "source range end must not be smaller than its start",
+                ));
+            }
+        }
+        if let Some(etag) = &self.source_etag_match {
+            if !etag.is_wire_safe() {
+                return Err(Error::invalid(
+                    Some(Operation::UploadPartCopy),
+                    "source if-match ETag must be non-empty and free of control characters",
+                ));
+            }
+        }
+        if let Some(version_id) = &self.source_version_id {
+            check_copy_source_version(version_id)
+                .map_err(|message| Error::invalid(Some(Operation::UploadPartCopy), message))?;
+        }
+        let mut request = PreparedRequest::new(
+            Operation::UploadPartCopy,
+            Method::PUT,
+            self.bucket,
+            Some(self.key),
+        );
+        request.query("partNumber", Some(self.part_number.to_string()));
+        request.query("uploadId", Some(self.upload_id.to_owned()));
+        let mut source = format!(
+            "/{}/{}",
+            self.source_bucket,
+            percent_encode(self.source_key, true)
+        );
+        if let Some(version_id) = &self.source_version_id {
+            source.push_str("?versionId=");
+            source.push_str(version_id);
+        }
+        request.header("x-oss-copy-source", source);
+        if let Some((start, end)) = self.source_range {
+            let value = match end {
+                Some(end) => format!("bytes={start}-{end}"),
+                None => format!("bytes={start}-"),
+            };
+            request.header("x-oss-copy-source-range", value);
+        }
+        if let Some(etag) = &self.source_etag_match {
+            request.header("x-oss-copy-source-if-match", etag.as_str());
+        }
+        let success = self.client.execute(request).await?;
+        let diagnostics = success.diagnostics.clone();
+        // OSS may answer a malformed/unsatisfiable source range by copying the
+        // whole object and omitting Content-Range.  A requested range therefore
+        // requires an exact documented echo; anything else is an ambiguous
+        // mutation and must never be retried blindly.
+        if let Some((requested_start, requested_end)) = self.source_range {
+            let mut ranges = success.headers.get_all("content-range").iter();
+            let Some(raw) = ranges.next() else {
+                return Err(decode_unknown(
+                    Operation::UploadPartCopy,
+                    Some(success.status),
+                    diagnostics,
+                    "UploadPartCopy source range response is missing Content-Range",
+                ));
+            };
+            let range = raw.to_str().ok().and_then(parse_copy_part_content_range);
+            let (Some((start, end, total)), None) = (range, ranges.next()) else {
+                return Err(decode_unknown(
+                    Operation::UploadPartCopy,
+                    Some(success.status),
+                    diagnostics,
+                    "UploadPartCopy source range response has a malformed Content-Range",
+                ));
+            };
+            let mismatch = start != requested_start
+                || requested_end.map_or(end != total - 1, |expected| end != expected);
+            if mismatch {
+                return Err(decode_unknown(
+                    Operation::UploadPartCopy,
+                    Some(success.status),
+                    diagnostics,
+                    "UploadPartCopy Content-Range does not echo the requested range",
+                ));
+            }
+        }
+        let root = xml::parse(&success.body).map_err(|error| {
+            decode_unknown(
+                Operation::UploadPartCopy,
+                Some(success.status),
+                diagnostics.clone(),
+                error.message(),
+            )
+        })?;
+        if root.name != "CopyPartResult" {
+            return Err(decode_unknown(
+                Operation::UploadPartCopy,
+                Some(success.status),
+                diagnostics,
+                "unexpected UploadPartCopy response document",
+            ));
+        }
+        let mut etags = root.children_named("ETag");
+        let etag = etags
+            .next()
+            .filter(|node| node.children.is_empty() && etags.next().is_none())
+            .and_then(|node| ETag::parse(&node.text).ok())
+            .ok_or_else(|| {
+                decode_unknown(
+                    Operation::UploadPartCopy,
+                    Some(success.status),
+                    diagnostics.clone(),
+                    "UploadPartCopy response requires exactly one childless valid ETag",
+                )
+            })?;
+        Ok(UploadPartCopyResponse {
+            bucket: self.bucket.to_owned(),
+            key: self.key.to_owned(),
+            upload_id: self.upload_id.to_owned(),
+            part_number: self.part_number,
+            etag: Some(etag),
+            last_modified: root.child_text("LastModified").map(ToOwned::to_owned),
+            source_version_id: header_string(&success.headers, "x-oss-copy-source-version-id"),
             diagnostics: success.diagnostics,
         })
     }
@@ -2541,44 +3697,20 @@ impl<'a> ListObjectsV2<'a> {
         }
         let mut objects = Vec::new();
         for contents in root.children_named("Contents") {
-            let Some(key) = contents.child_text_raw("Key") else {
-                return Err(decode_unknown(
-                    Operation::ListObjectsV2,
-                    Some(reqwest::StatusCode::OK),
-                    success.diagnostics.clone(),
-                    "ListObjectsV2 returned an object without a Key",
-                ));
-            };
-            let key = decode_url_if_encoded(
+            objects.push(parse_object_summary(
                 Operation::ListObjectsV2,
                 reqwest::StatusCode::OK,
                 &root,
-                key,
-                success.diagnostics.clone(),
-            )?;
-            objects.push(ObjectSummary {
-                key,
-                last_modified: contents.child_text("LastModified").map(ToOwned::to_owned),
-                etag: contents
-                    .child_text("ETag")
-                    .and_then(|value| ETag::parse(value).ok()),
-                size: contents.child_text("Size").and_then(parse_u64),
-                storage_class: contents.child_text("StorageClass").map(StorageClass::parse),
-                restore_info: contents.child_text("RestoreInfo").map(parse_restore_info),
-            });
+                contents,
+                &success.diagnostics,
+            )?);
         }
-        let mut common_prefixes = Vec::new();
-        for common in root.children_named("CommonPrefixes") {
-            if let Some(prefix) = common.child_text_raw("Prefix") {
-                common_prefixes.push(decode_url_if_encoded(
-                    Operation::ListObjectsV2,
-                    reqwest::StatusCode::OK,
-                    &root,
-                    prefix,
-                    success.diagnostics.clone(),
-                )?);
-            }
-        }
+        let common_prefixes = common_prefixes_from_xml(
+            Operation::ListObjectsV2,
+            reqwest::StatusCode::OK,
+            &root,
+            &success.diagnostics,
+        )?;
         Ok(ListObjectsV2Response {
             bucket: root
                 .child_text("Name")
@@ -2629,6 +3761,379 @@ impl<'a> ListObjectsV2<'a> {
     }
 }
 
+/// Builder for [`Client::list_objects`] (legacy V1 `?marker` pagination).
+#[must_use = "call .send().await to list objects"]
+pub struct ListObjects<'a> {
+    client: &'a Client,
+    bucket: &'a str,
+    prefix: Option<String>,
+    marker: Option<String>,
+    delimiter: Option<String>,
+    max_keys: u32,
+}
+
+impl<'a> ListObjects<'a> {
+    /// Only return keys that start with `prefix`.
+    pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = Some(prefix.into());
+        self
+    }
+
+    /// Continue after this key. Use the previous page's `next_marker`.
+    pub fn marker(mut self, marker: impl Into<String>) -> Self {
+        self.marker = Some(marker.into());
+        self
+    }
+
+    /// Group keys that share this delimiter, for example `/`.
+    pub fn delimiter(mut self, delimiter: impl Into<String>) -> Self {
+        self.delimiter = Some(delimiter.into());
+        self
+    }
+
+    /// Set `max-keys` (1..=1000; default 100).
+    pub fn max_keys(mut self, max_keys: u32) -> Self {
+        self.max_keys = max_keys;
+        self
+    }
+
+    /// Send the request. The SDK never retries.
+    pub async fn send(self) -> Result<ListObjectsResponse, Error> {
+        validate_bucket(Operation::ListObjects, self.bucket)?;
+        if let Some(prefix) = &self.prefix {
+            check_encoded_prefix(prefix)
+                .map_err(|message| Error::invalid(Some(Operation::ListObjects), message))?;
+        }
+        if let Some(marker) = &self.marker {
+            check_key_marker(marker)
+                .map_err(|message| Error::invalid(Some(Operation::ListObjects), message))?;
+        }
+        if let Some(delimiter) = &self.delimiter {
+            check_encoded_delimiter(delimiter)
+                .map_err(|message| Error::invalid(Some(Operation::ListObjects), message))?;
+        }
+        check_max_keys(self.max_keys)
+            .map_err(|message| Error::invalid(Some(Operation::ListObjects), message))?;
+        let mut request =
+            PreparedRequest::new(Operation::ListObjects, Method::GET, self.bucket, None);
+        // Like ListObjectsV2, always ask OSS to URL-encode echoed keys and
+        // cursors so XML-hostile bytes survive the round trip.
+        request.query("encoding-type", Some("url".to_owned()));
+        request.query("max-keys", Some(self.max_keys.to_string()));
+        if let Some(prefix) = &self.prefix {
+            if !prefix.is_empty() {
+                request.query("prefix", Some(prefix.clone()));
+            }
+        }
+        if let Some(marker) = &self.marker {
+            request.query("marker", Some(marker.clone()));
+        }
+        if let Some(delimiter) = &self.delimiter {
+            request.query("delimiter", Some(delimiter.clone()));
+        }
+        let success = self.client.execute(request).await?;
+        let diagnostics = success.diagnostics.clone();
+        let root = xml::parse(&success.body).map_err(|error| {
+            decode_unknown(
+                Operation::ListObjects,
+                Some(reqwest::StatusCode::OK),
+                diagnostics.clone(),
+                error.message(),
+            )
+        })?;
+        if root.name != "ListBucketResult" {
+            return Err(decode_unknown(
+                Operation::ListObjects,
+                Some(reqwest::StatusCode::OK),
+                diagnostics,
+                "unexpected ListObjects response document",
+            ));
+        }
+        let mut objects = Vec::new();
+        for contents in root.children_named("Contents") {
+            objects.push(parse_object_summary(
+                Operation::ListObjects,
+                reqwest::StatusCode::OK,
+                &root,
+                contents,
+                &success.diagnostics,
+            )?);
+        }
+        let common_prefixes = common_prefixes_from_xml(
+            Operation::ListObjects,
+            reqwest::StatusCode::OK,
+            &root,
+            &success.diagnostics,
+        )?;
+        let prefix = decode_optional_if_encoded(
+            Operation::ListObjects,
+            &root,
+            root.child_text_raw("Prefix"),
+            success.diagnostics.clone(),
+        )?;
+        let marker = decode_optional_if_encoded(
+            Operation::ListObjects,
+            &root,
+            root.child_text_raw("Marker"),
+            success.diagnostics.clone(),
+        )?;
+        let next_marker = decode_optional_if_encoded(
+            Operation::ListObjects,
+            &root,
+            root.child_text_raw("NextMarker"),
+            success.diagnostics.clone(),
+        )?;
+        let is_truncated =
+            parse_listing_is_truncated(Operation::ListObjects, &root, success.diagnostics.clone())?;
+        // A truncated page must carry a non-empty NextMarker; otherwise there
+        // is no cursor to resume from and traversal is stranded.
+        if is_truncated && next_marker.as_deref().is_none_or(str::is_empty) {
+            return Err(decode_unknown(
+                Operation::ListObjects,
+                Some(reqwest::StatusCode::OK),
+                success.diagnostics.clone(),
+                "ListObjects response is truncated but missing NextMarker",
+            ));
+        }
+        let delimiter = decode_optional_if_encoded(
+            Operation::ListObjects,
+            &root,
+            root.child_text_raw("Delimiter"),
+            success.diagnostics.clone(),
+        )?;
+        Ok(ListObjectsResponse {
+            bucket: root
+                .child_text("Name")
+                .or_else(|| root.child_text("Bucket"))
+                .unwrap_or(self.bucket)
+                .to_owned(),
+            prefix,
+            marker,
+            next_marker,
+            delimiter,
+            max_keys: root
+                .child_text("MaxKeys")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(self.max_keys),
+            is_truncated,
+            objects,
+            common_prefixes,
+            diagnostics: success.diagnostics,
+        })
+    }
+}
+
+/// Builder for [`Client::list_object_versions`].
+#[must_use = "call .send().await to list object versions"]
+pub struct ListObjectVersions<'a> {
+    client: &'a Client,
+    bucket: &'a str,
+    prefix: Option<String>,
+    key_marker: Option<String>,
+    version_id_marker: Option<String>,
+    delimiter: Option<String>,
+    max_keys: u32,
+}
+
+impl<'a> ListObjectVersions<'a> {
+    /// Only return keys that start with `prefix`.
+    pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = Some(prefix.into());
+        self
+    }
+
+    /// Continue after this key. Send `version_id_marker` only to resume inside
+    /// this key; a grouped-prefix page resumes with the key marker alone.
+    pub fn key_marker(mut self, key_marker: impl Into<String>) -> Self {
+        self.key_marker = Some(key_marker.into());
+        self
+    }
+
+    /// Continue after this version of `key_marker`. Requires `key_marker`.
+    pub fn version_id_marker(mut self, version_id_marker: impl Into<String>) -> Self {
+        self.version_id_marker = Some(version_id_marker.into());
+        self
+    }
+
+    /// Group keys that share this delimiter, for example `/`.
+    pub fn delimiter(mut self, delimiter: impl Into<String>) -> Self {
+        self.delimiter = Some(delimiter.into());
+        self
+    }
+
+    /// Set `max-keys` (1..=1000; default 100).
+    pub fn max_keys(mut self, max_keys: u32) -> Self {
+        self.max_keys = max_keys;
+        self
+    }
+
+    /// Send the request. The SDK never retries.
+    pub async fn send(self) -> Result<ListObjectVersionsResponse, Error> {
+        validate_bucket(Operation::ListObjectVersions, self.bucket)?;
+        if let Some(prefix) = &self.prefix {
+            check_encoded_prefix(prefix)
+                .map_err(|message| Error::invalid(Some(Operation::ListObjectVersions), message))?;
+        }
+        if let Some(key_marker) = &self.key_marker {
+            check_key_marker(key_marker)
+                .map_err(|message| Error::invalid(Some(Operation::ListObjectVersions), message))?;
+        }
+        if let Some(version_id_marker) = &self.version_id_marker {
+            check_version_id(version_id_marker)
+                .map_err(|message| Error::invalid(Some(Operation::ListObjectVersions), message))?;
+            // OSS documents that version-id-marker requires key-marker. Reject
+            // the ambiguous request locally instead of signing an invalid one.
+            if self.key_marker.is_none() {
+                return Err(Error::invalid(
+                    Some(Operation::ListObjectVersions),
+                    "version-id-marker requires key-marker",
+                ));
+            }
+        }
+        if let Some(delimiter) = &self.delimiter {
+            check_encoded_delimiter(delimiter)
+                .map_err(|message| Error::invalid(Some(Operation::ListObjectVersions), message))?;
+        }
+        check_max_keys(self.max_keys)
+            .map_err(|message| Error::invalid(Some(Operation::ListObjectVersions), message))?;
+        let mut request = PreparedRequest::new(
+            Operation::ListObjectVersions,
+            Method::GET,
+            self.bucket,
+            None,
+        );
+        // `versions` is the signed subresource; all echoes are URL-encoded.
+        request.query("versions", None);
+        request.query("encoding-type", Some("url".to_owned()));
+        request.query("max-keys", Some(self.max_keys.to_string()));
+        if let Some(prefix) = &self.prefix {
+            if !prefix.is_empty() {
+                request.query("prefix", Some(prefix.clone()));
+            }
+        }
+        if let Some(key_marker) = &self.key_marker {
+            request.query("key-marker", Some(key_marker.clone()));
+        }
+        if let Some(version_id_marker) = &self.version_id_marker {
+            request.query("version-id-marker", Some(version_id_marker.clone()));
+        }
+        if let Some(delimiter) = &self.delimiter {
+            request.query("delimiter", Some(delimiter.clone()));
+        }
+        let success = self.client.execute(request).await?;
+        let diagnostics = success.diagnostics.clone();
+        let root = xml::parse(&success.body).map_err(|error| {
+            decode_unknown(
+                Operation::ListObjectVersions,
+                Some(reqwest::StatusCode::OK),
+                diagnostics.clone(),
+                error.message(),
+            )
+        })?;
+        if root.name != "ListVersionsResult" {
+            return Err(decode_unknown(
+                Operation::ListObjectVersions,
+                Some(reqwest::StatusCode::OK),
+                diagnostics,
+                "unexpected ListObjectVersions response document",
+            ));
+        }
+        // Iterate the container children in document order: OSS interleaves
+        // Version and DeleteMarker entries and orders each key newest-first.
+        // Preserving that order is required for a correct traversal cursor.
+        let mut entries = Vec::new();
+        for child in &root.children {
+            if child.name == "Version" || child.name == "DeleteMarker" {
+                entries.push(parse_version_entry(
+                    Operation::ListObjectVersions,
+                    reqwest::StatusCode::OK,
+                    &root,
+                    child,
+                    &success.diagnostics,
+                )?);
+            }
+        }
+        let common_prefixes = common_prefixes_from_xml(
+            Operation::ListObjectVersions,
+            reqwest::StatusCode::OK,
+            &root,
+            &success.diagnostics,
+        )?;
+        let prefix = decode_optional_if_encoded(
+            Operation::ListObjectVersions,
+            &root,
+            root.child_text_raw("Prefix"),
+            success.diagnostics.clone(),
+        )?;
+        let key_marker = decode_optional_if_encoded(
+            Operation::ListObjectVersions,
+            &root,
+            root.child_text_raw("KeyMarker"),
+            success.diagnostics.clone(),
+        )?;
+        // Version ids and version-id markers are opaque and are not part of
+        // encoding-type=url.
+        let version_id_marker = root
+            .child_text_raw("VersionIdMarker")
+            .map(ToOwned::to_owned);
+        let next_key_marker = decode_optional_if_encoded(
+            Operation::ListObjectVersions,
+            &root,
+            root.child_text_raw("NextKeyMarker"),
+            success.diagnostics.clone(),
+        )?;
+        let next_version_id_marker = root
+            .child_text_raw("NextVersionIdMarker")
+            .map(ToOwned::to_owned);
+        let is_truncated = parse_listing_is_truncated(
+            Operation::ListObjectVersions,
+            &root,
+            success.diagnostics.clone(),
+        )?;
+        // A truncated page must carry a non-empty NextKeyMarker; otherwise the
+        // primary cursor is missing and traversal is stranded. The secondary
+        // NextVersionIdMarker is optional: a page that ends with a grouped
+        // CommonPrefixes entry has no version id to resume from, and OSS may
+        // return an empty NextVersionIdMarker for that page. A key-only resume
+        // is therefore valid and must not be rejected.
+        if is_truncated && next_key_marker.as_deref().is_none_or(str::is_empty) {
+            return Err(decode_unknown(
+                Operation::ListObjectVersions,
+                Some(reqwest::StatusCode::OK),
+                success.diagnostics.clone(),
+                "ListObjectVersions response is truncated but missing NextKeyMarker",
+            ));
+        }
+        let delimiter = decode_optional_if_encoded(
+            Operation::ListObjectVersions,
+            &root,
+            root.child_text_raw("Delimiter"),
+            success.diagnostics.clone(),
+        )?;
+        Ok(ListObjectVersionsResponse {
+            bucket: root
+                .child_text("Name")
+                .or_else(|| root.child_text("Bucket"))
+                .unwrap_or(self.bucket)
+                .to_owned(),
+            prefix,
+            key_marker,
+            version_id_marker,
+            next_key_marker,
+            next_version_id_marker,
+            delimiter,
+            max_keys: root
+                .child_text("MaxKeys")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(self.max_keys),
+            is_truncated,
+            entries,
+            common_prefixes,
+            diagnostics: success.diagnostics,
+        })
+    }
+}
+
 /// Builder for [`Client::get_object`].
 #[must_use = "call .send().await to download the object"]
 pub struct GetObject<'a> {
@@ -2637,6 +4142,7 @@ pub struct GetObject<'a> {
     key: &'a str,
     range: Option<(u64, Option<u64>)>,
     if_match: Option<ETag>,
+    version_id: Option<String>,
 }
 
 impl<'a> GetObject<'a> {
@@ -2650,6 +4156,13 @@ impl<'a> GetObject<'a> {
     /// Only succeed when the current ETag matches.
     pub fn if_match(mut self, etag: ETag) -> Self {
         self.if_match = Some(etag);
+        self
+    }
+
+    /// Read a specific historical version via the optional `versionId` query
+    /// parameter. Omitted means the current version.
+    pub fn version_id(mut self, version_id: impl Into<String>) -> Self {
+        self.version_id = Some(version_id.into());
         self
     }
 
@@ -2673,12 +4186,19 @@ impl<'a> GetObject<'a> {
                 ));
             }
         }
+        if let Some(version_id) = &self.version_id {
+            check_version_id(version_id)
+                .map_err(|message| Error::invalid(Some(Operation::GetObject), message))?;
+        }
         let mut request = PreparedRequest::new(
             Operation::GetObject,
             Method::GET,
             self.bucket,
             Some(self.key),
         );
+        if let Some(version_id) = &self.version_id {
+            request.query("versionId", Some(version_id.clone()));
+        }
         if let Some((start, end)) = self.range {
             let value = match end {
                 Some(end) => format!("bytes={start}-{end}"),
@@ -3150,6 +4670,24 @@ fn check_delimiter(delimiter: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate a `delimiter` for the two new native listings that always
+/// request `encoding-type=url`.
+///
+/// The official ListObjects and ListObjectVersions contract explicitly permits
+/// a `delimiter` containing characters XML 1.0 cannot represent when
+/// `encoding-type` is specified. Only the non-empty requirement and the
+/// existing short-delimiter policy remain; control characters are no longer
+/// rejected here so the value round-trips via percent encoding.
+fn check_encoded_delimiter(delimiter: &str) -> Result<(), String> {
+    if delimiter.is_empty() {
+        return Err("delimiter must not be empty".into());
+    }
+    if delimiter.len() > 8 {
+        return Err("delimiter must be a short string".into());
+    }
+    Ok(())
+}
+
 fn check_token(token: &str) -> Result<(), String> {
     if token.is_empty() {
         return Err("continuation token must not be empty".into());
@@ -3312,6 +4850,156 @@ fn decode_optional_if_encoded(
             diagnostics,
         )?)),
         None => Ok(None),
+    }
+}
+
+fn parse_object_summary(
+    operation: Operation,
+    status: reqwest::StatusCode,
+    root: &xml::Node,
+    contents: &xml::Node,
+    diagnostics: &Diagnostics,
+) -> Result<ObjectSummary, Error> {
+    let Some(key) = contents.child_text_raw("Key") else {
+        return Err(decode_unknown(
+            operation,
+            Some(status),
+            diagnostics.clone(),
+            "listing returned an object without a Key",
+        ));
+    };
+    Ok(ObjectSummary {
+        key: decode_url_if_encoded(operation, status, root, key, diagnostics.clone())?,
+        last_modified: contents.child_text("LastModified").map(ToOwned::to_owned),
+        etag: contents
+            .child_text("ETag")
+            .and_then(|value| ETag::parse(value).ok()),
+        size: contents.child_text("Size").and_then(parse_u64),
+        storage_class: contents.child_text("StorageClass").map(StorageClass::parse),
+        restore_info: contents.child_text("RestoreInfo").map(parse_restore_info),
+    })
+}
+
+fn common_prefixes_from_xml(
+    operation: Operation,
+    status: reqwest::StatusCode,
+    root: &xml::Node,
+    diagnostics: &Diagnostics,
+) -> Result<Vec<String>, Error> {
+    let mut common_prefixes = Vec::new();
+    for common in root.children_named("CommonPrefixes") {
+        if let Some(prefix) = common.child_text_raw("Prefix") {
+            common_prefixes.push(decode_url_if_encoded(
+                operation,
+                status,
+                root,
+                prefix,
+                diagnostics.clone(),
+            )?);
+        }
+    }
+    Ok(common_prefixes)
+}
+
+fn parse_optional_bool(value: &str) -> Option<bool> {
+    if value.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if value.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Parse the required `IsTruncated` element of a native listing.
+///
+/// OSS documents exactly `true` or `false`. For ListObjects and
+/// ListObjectVersions a missing or unrecognized value is a malformed success
+/// document: coercing it to `false` would silently hide a truncated page and
+/// strand the caller's traversal. ListObjectsV2 keeps its existing tolerant
+/// parse, so this helper is used only by the two native listing operations.
+fn parse_listing_is_truncated(
+    operation: Operation,
+    root: &xml::Node,
+    diagnostics: Diagnostics,
+) -> Result<bool, Error> {
+    let Some(value) = root.child_text("IsTruncated") else {
+        return Err(decode_unknown(
+            operation,
+            Some(reqwest::StatusCode::OK),
+            diagnostics,
+            "listing response is missing IsTruncated",
+        ));
+    };
+    parse_optional_bool(value).ok_or_else(|| {
+        decode_unknown(
+            operation,
+            Some(reqwest::StatusCode::OK),
+            diagnostics,
+            "listing response IsTruncated is not true or false",
+        )
+    })
+}
+
+fn parse_version_entry(
+    operation: Operation,
+    status: reqwest::StatusCode,
+    root: &xml::Node,
+    node: &xml::Node,
+    diagnostics: &Diagnostics,
+) -> Result<ObjectVersionEntry, Error> {
+    let Some(key) = node.child_text_raw("Key") else {
+        return Err(decode_unknown(
+            operation,
+            Some(status),
+            diagnostics.clone(),
+            "ListObjectVersions returned an entry without a Key",
+        ));
+    };
+    let key = decode_url_if_encoded(operation, status, root, key, diagnostics.clone())?;
+    // Version ids are opaque and are not part of encoding-type=url, so they
+    // are retained exactly rather than percent-decoded.
+    let version_id = node.child_text_raw("VersionId").map(ToOwned::to_owned);
+    let is_latest = node.child_text("IsLatest").and_then(parse_optional_bool);
+    let last_modified = node.child_text("LastModified").map(ToOwned::to_owned);
+    if node.name == "DeleteMarker" {
+        return Ok(ObjectVersionEntry::DeleteMarker(DeleteMarker {
+            key,
+            version_id,
+            is_latest,
+            last_modified,
+        }));
+    }
+    Ok(ObjectVersionEntry::Version(ObjectVersion {
+        key,
+        version_id,
+        is_latest,
+        last_modified,
+        etag: node
+            .child_text("ETag")
+            .and_then(|value| ETag::parse(value).ok()),
+        size: node.child_text("Size").and_then(parse_u64),
+        storage_class: node
+            .child_text("StorageClass")
+            .map(parse_version_storage_class),
+        restore_info: node.child_text("RestoreInfo").map(parse_restore_info),
+    }))
+}
+
+/// Parse the `StorageClass` element of `ListObjectVersions`.
+///
+/// The official version-listing example for a bucket that never enabled
+/// versioning returns the S3-compatible uppercase `<StorageClass>STANDARD</StorageClass>`,
+/// while the versioned examples return `Standard`; both denote the same OSS
+/// Standard class. Only this version-listing parser accepts the uppercase
+/// alias. [`StorageClass::parse`] and every other listing keep their existing
+/// exact wire values, so this is a local compatibility mapping rather than a
+/// broad change.
+fn parse_version_storage_class(value: &str) -> StorageClass {
+    if value.trim() == "STANDARD" {
+        StorageClass::Standard
+    } else {
+        StorageClass::parse(value)
     }
 }
 
@@ -3830,5 +5518,78 @@ mod tests {
             );
             assert_eq!(replayable_copy_metadata(&headers), None, "{value}");
         }
+    }
+
+    #[test]
+    fn check_encoded_prefix_allows_xml_inexpressible_chars() {
+        // Control chars and percent-encoded literal allowed (max 1023 bytes).
+        assert!(check_encoded_prefix("").is_ok());
+        assert!(check_encoded_prefix("ctl\u{1}%2F").is_ok());
+        assert!(check_encoded_prefix(&"p".repeat(1023)).is_ok());
+        assert!(check_encoded_prefix(&"p".repeat(1024)).is_err());
+        assert!(check_encoded_prefix("/abs").is_err());
+        // The legacy check_prefix still rejects controls.
+        assert!(check_prefix("ctl\u{1}%2F").is_err());
+    }
+
+    #[test]
+    fn check_encoded_delimiter_allows_xml_inexpressible_chars() {
+        assert!(check_encoded_delimiter("\u{1}").is_ok());
+        assert!(check_encoded_delimiter("short").is_ok());
+        assert!(check_encoded_delimiter("").is_err());
+        assert!(check_encoded_delimiter(&"d".repeat(9)).is_err());
+        // The legacy check_delimiter still rejects controls.
+        assert!(check_delimiter("\u{1}").is_err());
+    }
+
+    #[test]
+    fn parse_listing_is_truncated_rejects_missing_and_invalid() {
+        let diag = Diagnostics::default();
+        let missing = xml::parse(b"<ListBucketResult/>").unwrap();
+        assert!(
+            parse_listing_is_truncated(Operation::ListObjects, &missing, diag.clone()).is_err()
+        );
+        let invalid =
+            xml::parse(b"<ListBucketResult><IsTruncated>maybe</IsTruncated></ListBucketResult>")
+                .unwrap();
+        assert!(
+            parse_listing_is_truncated(Operation::ListObjects, &invalid, diag.clone()).is_err()
+        );
+        let ok_false =
+            xml::parse(b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+                .unwrap();
+        assert!(
+            !parse_listing_is_truncated(Operation::ListObjects, &ok_false, diag.clone()).unwrap()
+        );
+        let ok_true =
+            xml::parse(b"<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>")
+                .unwrap();
+        assert!(parse_listing_is_truncated(Operation::ListObjects, &ok_true, diag).unwrap());
+    }
+
+    #[test]
+    fn version_storage_class_accepts_documented_standard_alias_only_for_versions() {
+        // The official never-versioned fixture uses uppercase STANDARD.
+        assert_eq!(
+            parse_version_storage_class("STANDARD"),
+            StorageClass::Standard
+        );
+        assert_eq!(
+            parse_version_storage_class(" Standard "),
+            StorageClass::Standard
+        );
+        // Other listings keep exact parse: STANDARD is Unknown there.
+        assert_eq!(StorageClass::parse("STANDARD"), StorageClass::Unknown);
+        // Real OSS values still work.
+        assert_eq!(
+            parse_version_storage_class("Standard"),
+            StorageClass::Standard
+        );
+        assert_eq!(parse_version_storage_class("IA"), StorageClass::Ia);
+        // Only the exact documented alias is accepted.
+        assert_eq!(
+            parse_version_storage_class("STANDARD_IA"),
+            StorageClass::Unknown
+        );
     }
 }

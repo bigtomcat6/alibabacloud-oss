@@ -5,20 +5,61 @@ use std::fmt;
 pub enum Operation {
     PutObject,
     HeadObject,
+    GetObjectMeta,
     CopyObject,
     InitiateMultipartUpload,
     UploadPart,
+    UploadPartCopy,
     ListParts,
     CompleteMultipartUpload,
     AbortMultipartUpload,
     GetBucketVersioning,
+    PutBucketVersioning,
+    DescribeRegions,
+    GetBucketInfo,
+    GetBucketLocation,
+    GetBucketStat,
+    PutBucket,
+    DeleteBucket,
+    GetBucketAcl,
+    PutBucketAcl,
+    GetBucketLifecycle,
+    PutBucketLifecycle,
+    DeleteBucketLifecycle,
+    GetBucketCors,
+    PutBucketCors,
+    DeleteBucketCors,
+    GetBucketLogging,
+    PutBucketLogging,
+    DeleteBucketLogging,
+    GetBucketEncryption,
+    PutBucketEncryption,
+    DeleteBucketEncryption,
+    GetBucketTags,
+    PutBucketTags,
+    DeleteBucketTags,
+    GetBucketPolicy,
+    PutBucketPolicy,
+    DeleteBucketPolicy,
+    GetBucketPublicAccessBlock,
+    PutBucketPublicAccessBlock,
+    DeleteBucketPublicAccessBlock,
     GetObjectAcl,
+    PutObjectAcl,
+    GetObjectTagging,
+    PutObjectTagging,
+    DeleteObjectTagging,
+    GetSymlink,
+    PutSymlink,
     ListBuckets,
+    ListObjects,
     ListObjectsV2,
+    ListObjectVersions,
     GetObject,
     DeleteObject,
     DeleteMultipleObjects,
     RestoreObject,
+    CleanRestoredObject,
     ListMultipartUploads,
 }
 
@@ -28,20 +69,61 @@ impl Operation {
         match self {
             Self::PutObject => "PutObject",
             Self::HeadObject => "HeadObject",
+            Self::GetObjectMeta => "GetObjectMeta",
             Self::CopyObject => "CopyObject",
             Self::InitiateMultipartUpload => "InitiateMultipartUpload",
             Self::UploadPart => "UploadPart",
+            Self::UploadPartCopy => "UploadPartCopy",
             Self::ListParts => "ListParts",
             Self::CompleteMultipartUpload => "CompleteMultipartUpload",
             Self::AbortMultipartUpload => "AbortMultipartUpload",
             Self::GetBucketVersioning => "GetBucketVersioning",
+            Self::PutBucketVersioning => "PutBucketVersioning",
+            Self::DescribeRegions => "DescribeRegions",
+            Self::GetBucketInfo => "GetBucketInfo",
+            Self::GetBucketLocation => "GetBucketLocation",
+            Self::GetBucketStat => "GetBucketStat",
+            Self::PutBucket => "PutBucket",
+            Self::DeleteBucket => "DeleteBucket",
+            Self::GetBucketAcl => "GetBucketAcl",
+            Self::PutBucketAcl => "PutBucketAcl",
+            Self::GetBucketLifecycle => "GetBucketLifecycle",
+            Self::PutBucketLifecycle => "PutBucketLifecycle",
+            Self::DeleteBucketLifecycle => "DeleteBucketLifecycle",
+            Self::GetBucketCors => "GetBucketCors",
+            Self::PutBucketCors => "PutBucketCors",
+            Self::DeleteBucketCors => "DeleteBucketCors",
+            Self::GetBucketLogging => "GetBucketLogging",
+            Self::PutBucketLogging => "PutBucketLogging",
+            Self::DeleteBucketLogging => "DeleteBucketLogging",
+            Self::GetBucketEncryption => "GetBucketEncryption",
+            Self::PutBucketEncryption => "PutBucketEncryption",
+            Self::DeleteBucketEncryption => "DeleteBucketEncryption",
+            Self::GetBucketTags => "GetBucketTags",
+            Self::PutBucketTags => "PutBucketTags",
+            Self::DeleteBucketTags => "DeleteBucketTags",
+            Self::GetBucketPolicy => "GetBucketPolicy",
+            Self::PutBucketPolicy => "PutBucketPolicy",
+            Self::DeleteBucketPolicy => "DeleteBucketPolicy",
+            Self::GetBucketPublicAccessBlock => "GetBucketPublicAccessBlock",
+            Self::PutBucketPublicAccessBlock => "PutBucketPublicAccessBlock",
+            Self::DeleteBucketPublicAccessBlock => "DeleteBucketPublicAccessBlock",
             Self::GetObjectAcl => "GetObjectAcl",
+            Self::PutObjectAcl => "PutObjectAcl",
+            Self::GetObjectTagging => "GetObjectTagging",
+            Self::PutObjectTagging => "PutObjectTagging",
+            Self::DeleteObjectTagging => "DeleteObjectTagging",
+            Self::GetSymlink => "GetSymlink",
+            Self::PutSymlink => "PutSymlink",
             Self::ListBuckets => "ListBuckets",
+            Self::ListObjects => "ListObjects",
             Self::ListObjectsV2 => "ListObjectsV2",
+            Self::ListObjectVersions => "ListObjectVersions",
             Self::GetObject => "GetObject",
             Self::DeleteObject => "DeleteObject",
             Self::DeleteMultipleObjects => "DeleteMultipleObjects",
             Self::RestoreObject => "RestoreObject",
+            Self::CleanRestoredObject => "CleanRestoredObject",
             Self::ListMultipartUploads => "ListMultipartUploads",
         }
     }
@@ -54,11 +136,35 @@ impl Operation {
                 | Self::CopyObject
                 | Self::InitiateMultipartUpload
                 | Self::UploadPart
+                | Self::UploadPartCopy
                 | Self::CompleteMultipartUpload
                 | Self::AbortMultipartUpload
                 | Self::DeleteObject
                 | Self::DeleteMultipleObjects
                 | Self::RestoreObject
+                | Self::CleanRestoredObject
+                | Self::PutObjectAcl
+                | Self::PutObjectTagging
+                | Self::DeleteObjectTagging
+                | Self::PutSymlink
+                | Self::PutBucketVersioning
+                | Self::PutBucket
+                | Self::DeleteBucket
+                | Self::PutBucketAcl
+                | Self::PutBucketLifecycle
+                | Self::DeleteBucketLifecycle
+                | Self::PutBucketCors
+                | Self::DeleteBucketCors
+                | Self::PutBucketLogging
+                | Self::DeleteBucketLogging
+                | Self::PutBucketEncryption
+                | Self::DeleteBucketEncryption
+                | Self::PutBucketTags
+                | Self::DeleteBucketTags
+                | Self::PutBucketPolicy
+                | Self::DeleteBucketPolicy
+                | Self::PutBucketPublicAccessBlock
+                | Self::DeleteBucketPublicAccessBlock
         )
     }
 }

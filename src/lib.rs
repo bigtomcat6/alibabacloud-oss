@@ -29,6 +29,7 @@
 //! # }
 //! ```
 
+mod bucket;
 mod client;
 mod encoding;
 mod error;
@@ -36,21 +37,45 @@ mod ops;
 mod signer;
 mod xml;
 
+pub use bucket::{
+    ApplyServerSideEncryptionByDefault, BucketAcl, BucketEncryptionRule, BucketInfo,
+    BucketLoggingStatus, BucketOwner, BucketPolicyInfo, BucketSseInfo, BucketTag,
+    CorsConfiguration, CorsMethod, CorsRule, CreateBucket, CreateBucketResponse, DataRedundancy,
+    DeleteBucketCorsResponse, DeleteBucketEncryptionResponse, DeleteBucketLifecycleResponse,
+    DeleteBucketLoggingResponse, DeleteBucketPolicyResponse, DeleteBucketPublicAccessBlockResponse,
+    DeleteBucketResponse, DeleteBucketTagsResponse, DescribeRegions, DescribeRegionsResponse,
+    EncryptionAlgorithm, GetBucketAclResponse, GetBucketCorsResponse, GetBucketEncryptionResponse,
+    GetBucketInfoResponse, GetBucketLifecycleResponse, GetBucketLocationResponse,
+    GetBucketLoggingResponse, GetBucketPolicyResponse, GetBucketPublicAccessBlockResponse,
+    GetBucketStatResponse, GetBucketTagsResponse, KmsDataEncryption, LifecycleAbortMultipartUpload,
+    LifecycleConfiguration, LifecycleExpiration, LifecycleFilter, LifecycleNot, LifecycleRule,
+    LifecycleStatus, LifecycleTransition, LoggingEnabled, NoncurrentVersionExpiration,
+    NoncurrentVersionTransition, PublicAccessBlockConfiguration, PutBucketAclResponse,
+    PutBucketCorsResponse, PutBucketEncryptionResponse, PutBucketLifecycleResponse,
+    PutBucketLoggingResponse, PutBucketPolicyResponse, PutBucketPublicAccessBlockResponse,
+    PutBucketTagsResponse, PutBucketVersioningResponse, RegionInfo,
+};
 pub use client::{Client, ClientBuilder, Credentials, ObjectStream, UploadBody};
 pub use encoding::ETag;
 pub use error::{
     Diagnostics, Error, InvalidInput, Operation, OutcomeUnknown, ServiceError, UnknownPhase,
 };
 pub use ops::{
-    AbortMultipartUpload, AbortMultipartUploadResponse, BucketSummary, CompleteMultipartUpload,
-    CompleteMultipartUploadResponse, CompletedPart, CopyObject, CopyObjectMetadata,
-    CopyObjectResponse, DeleteMultipleObjects, DeleteMultipleObjectsResponse, DeleteObject,
-    DeleteObjectError, DeleteObjectResponse, GetBucketVersioningResponse, GetObject, GetObjectAcl,
-    GetObjectAclResponse, GetObjectResponse, HeadObject, HeadObjectResponse,
-    InitiateMultipartUpload, InitiateMultipartUploadResponse, ListBuckets, ListBucketsResponse,
-    ListMultipartUploads, ListMultipartUploadsResponse, ListObjectsV2, ListObjectsV2Response,
-    ListParts, ListPartsResponse, MultipartUploadSummary, ObjectAcl, ObjectSummary, PartSummary,
-    PutObject, PutObjectResponse, RestoreInfo, RestoreObject, RestoreObjectResponse,
-    RestoreOutcome, RestoreState, RestoreTier, ServerSideEncryption, StorageClass, UploadPart,
-    UploadPartResponse, VersioningStatus,
+    AbortMultipartUpload, AbortMultipartUploadResponse, BucketSummary, CleanRestoredObjectResponse,
+    CompleteMultipartUpload, CompleteMultipartUploadResponse, CompletedPart, CopyObject,
+    CopyObjectMetadata, CopyObjectResponse, DeleteMarker, DeleteMultipleObjects,
+    DeleteMultipleObjectsResponse, DeleteObject, DeleteObjectError, DeleteObjectResponse,
+    DeleteObjectTagging, DeleteObjectTaggingResponse, GetBucketVersioningResponse, GetObject,
+    GetObjectAcl, GetObjectAclResponse, GetObjectMeta, GetObjectMetaResponse, GetObjectResponse,
+    GetObjectTagging, GetObjectTaggingResponse, GetSymlink, GetSymlinkResponse, HeadObject,
+    HeadObjectResponse, InitiateMultipartUpload, InitiateMultipartUploadResponse, ListBuckets,
+    ListBucketsResponse, ListMultipartUploads, ListMultipartUploadsResponse, ListObjectVersions,
+    ListObjectVersionsResponse, ListObjects, ListObjectsResponse, ListObjectsV2,
+    ListObjectsV2Response, ListParts, ListPartsResponse, MultipartUploadSummary, ObjectAcl,
+    ObjectSummary, ObjectTag, ObjectVersion, ObjectVersionEntry, PartSummary, PutObject,
+    PutObjectAcl, PutObjectAclResponse, PutObjectResponse, PutObjectTagging,
+    PutObjectTaggingResponse, PutSymlink, PutSymlinkResponse, RestoreInfo, RestoreObject,
+    RestoreObjectResponse, RestoreOutcome, RestoreState, RestoreTier, ServerSideEncryption,
+    StorageClass, UploadPart, UploadPartCopy, UploadPartCopyResponse, UploadPartResponse,
+    VersioningStatus,
 };
